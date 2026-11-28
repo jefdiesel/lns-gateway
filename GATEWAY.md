@@ -256,3 +256,14 @@ Because the domain is controlled by one setting (`GATEWAY_DOMAIN`), migrating la
    - `GATEWAY_CF_ZONE=<new-zone-id>` (if purge hook is used)
 7. Restart `lns-gateway/serve.mjs`.
 8. Submit `lnsweb.app` to the Public Suffix List (PSL) Private Domains section so every `<name>.lnsweb.app` is treated as its own registrable site by browsers.
+
+## 8. Raw stored bytes (`/.lns/raw/<cid>`)
+
+`GET` (or `HEAD`) `https://<name>.<GATEWAY_DOMAIN>/.lns/raw/<cid>` returns the **unmodified** stored bytes of one blob of that name's **current** published tree: the root (`cid`), a folder list, or a file. It is for clients that check every byte themselves against the hashes in the name record, such as the Names Browser on a phone without a Logos Storage node. Pages on the gateway are sanitized (scripts stripped, banner added), so their bytes never match the pinned hash; these bytes do.
+
+- **Only CIDs of the current tree.** The gateway resolves the name exactly as for pages, then walks the current tree (root, every folder list, every file; manifest sites and on-chain `lns-links/1` roots included) and serves a CID only if it is in it. Any other CID, any other `/.lns/` path, a name with no site, and `gateway=off` all get the identical no-site `404` page. On-chain HTML pages have no CIDs, so they have no raw URLs.
+- **Verified before sending.** The bytes are checked against the SHA-256 pinned for that CID in the tree before a byte is sent; a mismatch is a `502` (`no-store`), never the bytes.
+- **Same rules as pages.** Name, root, blob and folder takedowns give the same `451`; the same size caps (`GATEWAY_MAX_INLINE`, `GATEWAY_MAX_DOWNLOAD` by file extension, 2 MiB for lists) and the same Storage and Argon2id flood limits apply. A takedown also purges the raw URLs served for that name from Cloudflare.
+- **Headers.** `Content-Type: application/octet-stream`, `Content-Disposition: attachment`, `X-Content-Type-Options: nosniff`, `Content-Security-Policy: sandbox; default-src 'none'`, `Cache-Control: public, max-age=31536000, immutable` (content-addressed), `ETag` and `X-LNS-SHA256` (the pinned hash), `Access-Control-Allow-Origin: *`, `X-Robots-Tag: noindex, nofollow`. Nothing is ever rendered from this route.
+- **When part of the tree can't be fetched.** If Storage can't give a subfolder list right now, a CID that may be below it is a `502` (`no-store`, retry shortly), not a `404`.
+- **Cost.** Same as pages: `200`s are cached at the Cloudflare edge for a year, `404`s for 5 minutes, and the query string is ignored. No Worker runs.

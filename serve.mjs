@@ -36,6 +36,7 @@ import {
   isBinaryDownloadPath,
   isLinksContentType,
   isLinksListText,
+  MAX_LINKS_DEPTH,
   MAX_ONCHAIN_LINKS_BYTES,
   parseLinksList,
   resolveLinksSync,
@@ -80,6 +81,13 @@ const SHA256_RE = /^[0-9a-f]{64}$/i;
 const IMM_PATH_RE = /^\/_imm\/([0-9a-f]{64})\/([^/]+)$/;
 const CTRL_RE = /[\x00-\x1f\x7f-\x9f]/;
 const MAX_IMM_ENTRIES_PER_SITE = 20_000;
+// `GET /.lns/raw/<cid>`: the unmodified stored bytes of one blob in the name's current tree (RAW-ROUTE in GATEWAY.md).
+const RAW_PREFIX = "/.lns/";
+const RAW_PATH_RE = /^\/\.lns\/raw\/([A-Za-z0-9]{8,128})$/;
+export const RAW_HTTP_CSP = "sandbox; default-src 'none'";
+const MAX_RAW_INDEX_ENTRIES = 20_000;
+const MAX_RAW_INDEX_FOLDERS = 2_000;
+const MAX_RAW_SERVED_PER_SITE = 20_000;
 
 /**
  * The only Content-Types the gateway ever sends for site files, chosen by file extension alone (never by a manifest
@@ -791,6 +799,9 @@ export function createGatewayHandler({
       const siteBlocked = blockedNameSet.has(sName) || (rootSha && blockedHashSet.has(rootSha));
       if (siteBlocked) {
         addPurgePath(sName, "/");
+        if (siteEntry.rawServed) {
+          for (const cid of siteEntry.rawServed.keys()) addPurgePath(sName, `/.lns/raw/${cid}`);
+        }
         if (siteEntry.immEntries) {
           for (const [sha, info] of siteEntry.immEntries.entries()) {
             addPurgePath(sName, `/_imm/${sha}/${encodePathSegment(basename(info.sitePath))}`);
@@ -799,6 +810,12 @@ export function createGatewayHandler({
         }
         clearSiteCache(sName);
         continue;
+      }
+      if (blockedHashSet.size > 0 && siteEntry.rawServed) {
+        for (const [cid, info] of siteEntry.rawServed.entries()) {
+          const hitFolder = Array.isArray(info.folderSha256s) && info.folderSha256s.some((fs) => blockedHashSet.has(fs));
+          if (blockedHashSet.has(info.sha256) || hitFolder) addPurgePath(sName, `/.lns/raw/${cid}`);
+        }
       }
       if (blockedHashSet.size > 0 && siteEntry.immEntries) {
         for (const [sha, info] of siteEntry.immEntries.entries()) {
@@ -1125,6 +1142,7 @@ export function createGatewayHandler({
         fetchedAt: now(),
         rootState: prev ? prev.rootState : null,
         immEntries: prev && prev.immEntries ? prev.immEntries : new Map(),
+        rawServed: prev && prev.rawServed ? prev.rawServed : new Map(),
       };
       siteCache.set(name, entry);
       return entry;
@@ -1357,6 +1375,121 @@ export function createGatewayHandler({
       siteEntry.rootState = state;
       return state;
     });
+  }
+
+  const rawIndexSingleFlight = new SingleFlight();
+
+  /**
+   * Every CID of the site's CURRENT tree (root, folder lists, files) with its pinned SHA-256, the size cap that
+   * applies to it, and the folder hashes above it, for `GET /.lns/raw/<cid>`. Built from `rootState` only (never from
+   * `immEntries`, which keeps an old root's assets for the grace window), memoized on that `rootState`.
+   * A subtree that is blocked, unpinned or malformed is left out; a subtree that could not be fetched right now marks
+   * the index incomplete, which is kept only briefly and turns a miss into a retryable 502 instead of a 404.
+   */
+  async function getRawIndex(siteEntry, rootState, signal) {
+    const nowMs = now();
+    const memo = rootState.rawIndex;
+    if (memo && (memo.complete || nowMs < memo.retryAfter)) return memo;
+    // Shared by every request for this root and not tied to any one of them (one visitor leaving must not fail the
+    // others); each request still stops waiting at its own deadline or disconnect.
+    const shared = rawIndexSingleFlight.run(`raw:${siteEntry.name}:${rootState.rootSha256}`, async () => {
+      const again = rootState.rawIndex;
+      if (again && (again.complete || now() < again.retryAfter)) return again;
+      const index = await buildRawIndex(siteEntry.name, rootState);
+      rootState.rawIndex = index;
+      return index;
+    });
+    if (!signal) return shared;
+    if (signal.aborted) throw signal.reason ?? new ClientGoneError();
+    return new Promise((resolve, reject) => {
+      const onAbort = () => reject(signal.reason ?? new ClientGoneError());
+      signal.addEventListener("abort", onAbort, { once: true });
+      shared.then(
+        (v) => {
+          signal.removeEventListener("abort", onAbort);
+          resolve(v);
+        },
+        (e) => {
+          signal.removeEventListener("abort", onAbort);
+          reject(e);
+        },
+      );
+    });
+  }
+
+  async function buildRawIndex(name, rootState) {
+    const listMax = Math.min(config.maxInlineBytes, MAX_LINKS_OR_MANIFEST_BYTES);
+    const entries = new Map();
+    let complete = true;
+    const add = (cid, sha256, info) => {
+      const sha = typeof sha256 === "string" ? sha256.trim().toLowerCase() : "";
+      if (!cid || !SHA256_RE.test(sha) || entries.has(cid) || entries.size >= MAX_RAW_INDEX_ENTRIES) return false;
+      entries.set(cid, { sha256: sha, ...info });
+      return true;
+    };
+    const fileMax = (sitePath) => (isBinaryDownloadPath(sitePath) ? config.maxDownloadBytes : config.maxInlineBytes);
+
+    if (rootState.kind === "single") {
+      if (rootState.source === "cid") add(rootState.rootCid, rootState.rootSha256, { maxBytes: config.maxInlineBytes, folderSha256s: [] });
+    } else if (rootState.kind === "manifest") {
+      add(rootState.rootCid, rootState.rootSha256, { maxBytes: listMax, folderSha256s: [] });
+      for (const [sitePath, entry] of Object.entries(rootState.manifest.files)) {
+        add(entry.cid, entry.sha256, { maxBytes: fileMax(sitePath), size: entry.size ?? null, folderSha256s: [] });
+      }
+    } else if (rootState.kind === "links") {
+      if (rootState.source === "cid") add(rootState.rootCid, rootState.rootSha256, { maxBytes: listMax, folderSha256s: [] });
+      const seenFolders = new Set();
+      let folders = 0;
+      // Breadth-first over folder lists; `queue` holds [list, dirPrefix, folderSha256s above its entries].
+      const queue = [[rootState.rootList, "", [], 0]];
+      while (queue.length > 0) {
+        const [list, prefix, chain, depth] = queue.shift();
+        for (const e of list.entries || []) {
+          if (!e || !e.cid) continue;
+          const sha = typeof e.sha256 === "string" ? e.sha256.trim().toLowerCase() : "";
+          if (!SHA256_RE.test(sha)) continue; // unpinned: never served raw
+          const sitePath = `${prefix}/${e.name}`;
+          if (e.kind !== "dir") {
+            add(e.cid, sha, { maxBytes: fileMax(sitePath), folderSha256s: chain });
+            continue;
+          }
+          add(e.cid, sha, { maxBytes: listMax, folderSha256s: chain });
+          if (blocklist.isHashBlocked(sha).blocked) continue; // taken down: nothing below it
+          if (seenFolders.has(sha) || depth + 1 > MAX_LINKS_DEPTH || folders >= MAX_RAW_INDEX_FOLDERS) continue;
+          seenFolders.add(sha);
+          folders += 1;
+          let sub = folderCache.get(sha);
+          if (!sub) {
+            let blob;
+            try {
+              blob = await fetchVerifiedBlob(e.cid, sha, { maxBytes: listMax, site: name });
+            } catch (err) {
+              if (err instanceof GatewayError && (err.status === 451 || err.status === 413)) continue;
+              complete = false; // Storage could not give it right now: try again later
+              continue;
+            }
+            let parsed = null;
+            try {
+              parsed = parseLinksList(new TextDecoder("utf-8", { fatal: true }).decode(blob.bytes));
+            } catch {
+              parsed = null;
+            }
+            if (!parsed || !parsed.ok) continue; // malformed list: its own bytes stay listed, nothing below it
+            sub = { list: parsed, sha256: blob.sha256, byteLength: blob.bytes.length };
+            folderCache.set(sha, sub);
+          }
+          queue.push([sub.list, sitePath, [...chain, sha], depth + 1]);
+        }
+      }
+    }
+    return { entries, complete, retryAfter: complete ? Infinity : now() + 30_000 };
+  }
+
+  function rememberRawServed(siteEntry, cid, info) {
+    if (!siteEntry.rawServed) siteEntry.rawServed = new Map();
+    const served = siteEntry.rawServed;
+    if (!served.has(cid) && served.size >= MAX_RAW_SERVED_PER_SITE) served.delete(served.keys().next().value);
+    served.set(cid, { sha256: info.sha256, folderSha256s: info.folderSha256s || [] });
   }
 
   function makeSubresourceResolvers(siteEntry, rootState, currentFolderEntries = null, currentCanonicalDir = "/") {
@@ -1709,6 +1842,14 @@ export function createGatewayHandler({
         return;
       }
 
+      // `/.lns/` is the gateway's own namespace: only `/.lns/raw/<cid>` exists there; anything else is the
+      // same no-site page, without a chain lookup.
+      const rawMatch = reqPath.startsWith(RAW_PREFIX) ? RAW_PATH_RE.exec(reqPath) : null;
+      if (reqPath.startsWith(RAW_PREFIX) && !rawMatch) {
+        sendNoSitePage(req, res);
+        return;
+      }
+
       const siteEntry = await resolveSiteEntry(name);
       if (!siteEntry) {
         sendNoSitePage(req, res);
@@ -1725,6 +1866,64 @@ export function createGatewayHandler({
       const rootState = await loadSiteRoot(siteEntry, reqSignal);
       if (!rootState) {
         sendNoSitePage(req, res);
+        return;
+      }
+
+      // Route 0: raw stored bytes of one blob of the CURRENT tree (`/.lns/raw/<cid>`), for clients that verify
+      // every byte themselves (the Names Browser on a phone with no Storage node). Never sanitized or rewritten.
+      if (rawMatch) {
+        const cid = rawMatch[1];
+        const index = await getRawIndex(siteEntry, rootState, reqSignal);
+        const info = index.entries.get(cid);
+        if (!info) {
+          if (!index.complete) {
+            throw new GatewayError(502, "Site tree incomplete", "Part of this site could not be fetched right now. Please retry shortly.", {
+              cacheControl: CACHE_CONTROL_NO_STORE,
+            });
+          }
+          sendNoSitePage(req, res);
+          return;
+        }
+        const folderBlocked = info.folderSha256s.some((fs) => blocklist.isHashBlocked(fs).blocked);
+        if (blocklist.isHashBlocked(info.sha256).blocked || folderBlocked) {
+          sendStatusPage(req, res, {
+            status: 451,
+            title: "Site removed",
+            message: "This content has been removed from this gateway.",
+            cacheControl: CACHE_CONTROL_BLOCKED,
+            abuseUrl: config.abuseUrl,
+            name,
+          });
+          return;
+        }
+        if (info.size !== null && info.size !== undefined && info.size > info.maxBytes) throw tooLargeError(info.maxBytes);
+        // fetchVerifiedBlob checks the bytes against the pinned SHA-256 before anything is sent.
+        const blob = await fetchVerifiedBlob(cid, info.sha256, {
+          maxBytes: info.maxBytes,
+          expectedSize: info.size ?? null,
+          site: name,
+          signal: reqSignal,
+        });
+        if (sha256Hex(blob.bytes) !== info.sha256) {
+          throw new GatewayError(502, "Integrity check failed", "Content SHA-256 did not match its pinned hash.");
+        }
+        rememberRawServed(siteEntry, cid, info);
+        const etag = `"${info.sha256}"`;
+        applySecurityHeaders(res, { allowIndex: false, csp: RAW_HTTP_CSP, allowCors: true });
+        res.setHeader("Cache-Control", CACHE_CONTROL_IMMUTABLE);
+        res.setHeader("ETag", etag);
+        res.setHeader("X-LNS-SHA256", info.sha256);
+        if (ifNoneMatchMatches(req.headers["if-none-match"], etag)) {
+          res.statusCode = 304;
+          res.end();
+          return;
+        }
+        res.setHeader("Content-Type", "application/octet-stream");
+        res.setHeader("Content-Disposition", `attachment; filename="${cid}"`);
+        res.setHeader("Content-Length", String(blob.bytes.length));
+        res.statusCode = 200;
+        if (req.method === "HEAD") res.end();
+        else res.end(Buffer.isBuffer(blob.bytes) ? blob.bytes : Buffer.from(blob.bytes));
         return;
       }
 
