@@ -320,7 +320,7 @@ function decodeCssEscapes(css) {
  * Bumped whenever sanitizer output changes for the same input; part of the ETag of every sanitized response, so a
  * revalidating CDN or browser picks up the new output instead of a 304 for the old one.
  */
-export const SANITIZER_REVISION = "s3";
+export const SANITIZER_REVISION = "s4"; // s4 (2026-11-28): accessible banner (region, focus ring, rem text, invisible-copy spacer)
 
 /** Name of the cascade layer the gateway declares first; user CSS can never use or join it. */
 export const PROTECT_LAYER = "lns-gateway-protect";
