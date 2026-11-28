@@ -2,7 +2,7 @@
 // Uses only Node built-ins, `./derive.mjs`, and package-free `lns-browser/basecamp/qml/logic.mjs`.
 
 import { extname } from "node:path";
-import { tryParseManifestJson } from "./vendor/lns-browser/logic.mjs";
+import { tryParseManifestJson } from "./browser-logic/logic.mjs";
 import { isValidCid, normalizeSitePath, readBodyCapped, readJsonCapped, sha256Hex } from "./derive.mjs";
 
 export const MANIFEST_KIND = "lns-site-manifest";

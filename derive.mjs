@@ -8,7 +8,7 @@ import {
   isValidName,
   normalizeName,
   parseUrl,
-} from "./vendor/lns-browser/logic.mjs";
+} from "./browser-logic/logic.mjs";
 
 const utf8 = new TextEncoder();
 

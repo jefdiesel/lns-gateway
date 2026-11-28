@@ -20,7 +20,7 @@ import {
   resolveLinksSync,
   resolveRelativeSitePath,
   stepLinksResolve,
-} from "./vendor/lns-browser/logic.mjs";
+} from "./browser-logic/logic.mjs";
 
 export {
   cmpCodePoint,

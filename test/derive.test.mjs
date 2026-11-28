@@ -44,7 +44,7 @@ import {
 } from "../derive.mjs";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
-const LNS_JS_PATH = join(__dirname, "..", "vendor", "lns-browser", "lns.js");
+const LNS_JS_PATH = join(__dirname, "..", "browser-logic", "lns.js.txt");
 const utf8 = new TextEncoder();
 
 function concatBytes(...parts) {
