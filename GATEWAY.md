@@ -46,6 +46,7 @@ All settings are validated by `lns-gateway/gateway-config.mjs`:
 - **Default-on:** Every valid, unreserved LNS name with a site is served automatically.
 - **Opt-out:** Set `gateway=off` in the LNS profile text entries (`names profile <name> --set gateway=off`) to disable serving on the HTTPS gateway (`404`).
 - **Search engine indexing:** `X-Robots-Tag: noindex, nofollow` is sent on all responses by default unless the owner sets `gateway.index=on`.
+- **Members-only folders (`gate=nft`, `gate.collection`, `gate.paths`):** every path under `gate.paths`, and the root ring files `lns-gate.ring` / `lns-gate.ring.<n>`, gets the static members-only notice (same look as the no-site page, `200`, short CDN cache, no scripts) with an `lns://<name>/<folder>/` link to open it in the Names Browser. The gateway holds no keys and never unlocks. Any stored file that is gate ciphertext (`LNSG1`) or a ring (`LNSR1`) gets the notice too, even if the record's `gate.*` texts are missing. Public pages of the same site are unaffected, and `/.lns/raw/<cid>` still serves the ciphertext bytes to apps. Static snapshots (`snapshot.mjs`) drop the gated files and write the notice as each gated folder's `index.html`.
 
 ## 3. Running on the M2
 

@@ -20,6 +20,13 @@ import {
   sha256Hex,
 } from "./derive.mjs";
 import {
+  buildMembersOnlyPage,
+  GATE_FILE_MAGIC,
+  GATE_RING_MAGIC,
+  matchGatedRequestPath,
+  parseGateProfileTexts,
+} from "./gate.mjs";
+import {
   isLinksContentType,
   isLinksListText,
   MAX_ONCHAIN_LINKS_BYTES,
@@ -401,9 +408,50 @@ function wrapPlainTextAsHtml(name, text) {
  * and returns `{ name, source, hash, cid, files }` (Map<sitePath, Buffer>) without writing to disk.
  * Refuses anything whose hash is missing or does not match.
  */
-export async function fetchAndVerifySite(
+/**
+ * Fetches, verifies and sanitizes one site for the static snapshot. Members-only folders of a gated
+ * site (`gate=nft`, `gate.paths`) never reach the snapshot: their files and the root ring are dropped
+ * and each gated folder gets the members-only notice as its `index.html`. Any file that is gate
+ * ciphertext is dropped too, even when the record's `gate.*` texts are missing.
+ */
+export async function fetchAndVerifySite(rawName, options) {
+  let texts = {};
+  const site = await fetchAndVerifySiteUngated(rawName, {
+    ...options,
+    onRecord: (record) => {
+      texts = record?.texts || {};
+    },
+  });
+  return stripGatedFromSnapshot(site, texts);
+}
+
+/** Drops members-only files and gate ciphertext from a snapshot's `files` map (see `fetchAndVerifySite`). */
+export function stripGatedFromSnapshot(site, texts) {
+  const gateInfo = parseGateProfileTexts(texts);
+  const files = new Map();
+  for (const [sitePath, bytes] of site.files) {
+    const inGate = gateInfo.enabled && matchGatedRequestPath(sitePath, gateInfo.paths);
+    const isRing = gateInfo.enabled && /^\/lns-gate\.ring(?:\.\d+)?$/.test(sitePath);
+    if (inGate || isRing || startsWithGateMagic(bytes)) continue;
+    files.set(sitePath, bytes);
+  }
+  for (const prefix of gateInfo.paths) {
+    const notice = buildMembersOnlyPage({ name: site.name, gatedPath: `/${prefix}` });
+    files.set(`/${prefix}index.html`, Buffer.from(notice, "utf-8"));
+  }
+  return { ...site, files };
+}
+
+function startsWithGateMagic(bytes) {
+  if (!bytes || bytes.length < GATE_FILE_MAGIC.length) return false;
+  const head = Buffer.from(bytes.buffer, bytes.byteOffset, GATE_FILE_MAGIC.length);
+  return head.equals(GATE_FILE_MAGIC) || head.equals(GATE_RING_MAGIC);
+}
+
+async function fetchAndVerifySiteUngated(
   rawName,
   {
+    onRecord = () => {},
     sequencer,
     registry,
     storage,
@@ -423,6 +471,7 @@ export async function fetchAndVerifySite(
   if (!record) {
     throw new Error(`LNS name "${name}" is not registered`);
   }
+  onRecord(record);
 
   if (record.cid) {
     if (!record.cidSha256) {

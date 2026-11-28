@@ -347,9 +347,13 @@ export async function loadConfig(configPathOrDir, overrides = {}) {
       typeof parsed.gate.lezNft === "string" && parsed.gate.lezNft.trim()
         ? parsed.gate.lezNft.trim()
         : "lez-nft";
+    // `https.command` deploys the local folder as it is, members' pages in plain text included. On a gated
+    // site it runs only when lns.json says the command leaves the gated folders out.
+    const httpsExcludesGated = parsed.gate.httpsExcludesGated === true;
     gate = {
       collection,
       paths,
+      httpsExcludesGated,
       seedFile,
       seedFileAbs,
       stateFile,
@@ -1220,6 +1224,15 @@ export async function singlePublish({
     if (!cfg.https.command) {
       throw new Error(`${cfg.configPath}: missing "https.command" (or pass --lns-only)`);
     }
+  }
+
+  if (!lnsOnly && cfg.gate && !cfg.gate.httpsExcludesGated) {
+    throw new Error(
+      `${cfg.configPath}: this site has members-only folders (${cfg.gate.paths.map((p) => `/${p}`).join(", ")}), ` +
+        `and "https.command" would deploy them to ${cfg.https.url} in plain text. ` +
+        `Leave those folders out of the https deploy and set "gate": { "httpsExcludesGated": true }, ` +
+        `or publish with --lns-only. Nothing was uploaded.`,
+    );
   }
 
   const steps = {

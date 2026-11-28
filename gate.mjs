@@ -869,6 +869,81 @@ export function matchGatedRequestPath(reqPath, gatePaths = []) {
 }
 
 // ---------------------------------------------------------------------------
+// Members-only notice (HTTPS gateway and static snapshots): never unlocks anything
+// ---------------------------------------------------------------------------
+
+function escapeNoticeHtml(text) {
+  return String(text ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+/**
+ * Static, zero-JS, CDN-cached "Members only" notice served for paths under `gate.paths`
+ * (and for any stored blob that is gate ciphertext). Same look as the no-site page.
+ * The HTTPS gateway never holds keys, runs no page code, and never unlocks gated content:
+ * members' pages open only in the Names Browser or the Names app, which hold the ticket.
+ */
+export function buildMembersOnlyPage({ name, gatedPath = "/", reportHref = "" }) {
+  const safeName = escapeNoticeHtml(name);
+  const cleanGated = String(gatedPath || "/").startsWith("/") ? String(gatedPath || "/") : `/${gatedPath}`;
+  const lnsUri = `lns://${name}${cleanGated}`;
+  const reportPart = reportHref
+    ? ` <a href="${escapeNoticeHtml(reportHref)}" rel="noopener noreferrer">Report abuse</a>.`
+    : "";
+  return `<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Members only · lns://${safeName}</title>
+<style>
+:root{--bg:#fbfaf7;--surface:#fff;--ink:#1c2230;--muted:#5a6373;--line:#e2ded5;--soft:#f3f1ec;--accent:#1d5bbf;--code-bg:#eeebe4}
+@media (prefers-color-scheme:dark){:root{--bg:#13151a;--surface:#191c22;--ink:#e4e7ec;--muted:#9aa3b1;--line:#2b3039;--soft:#1b1f26;--accent:#84b2ff;--code-bg:#222731}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.6 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+main{max-width:640px;margin:0 auto;padding:56px 20px 64px}
+.code{font:600 13px/1 ui-monospace,"SF Mono",Menlo,Consolas,monospace;letter-spacing:.08em;color:var(--muted);text-transform:uppercase}
+h1{font-size:30px;line-height:1.25;margin:10px 0 12px}
+h2{font-size:19px;margin:36px 0 10px}
+p,li{color:var(--ink)}
+.lead{font-size:18px;color:var(--muted);margin:0 0 24px}
+.card{background:var(--surface);border:1px solid var(--line);border-radius:10px;padding:18px 20px;margin:18px 0}
+ul,ol{padding-left:22px;margin:8px 0}
+li{margin:6px 0}
+a{color:var(--accent);text-underline-offset:3px}
+a:focus-visible{outline:3px solid var(--accent);outline-offset:2px;border-radius:3px}
+code{font:14px ui-monospace,"SF Mono",Menlo,Consolas,monospace;background:var(--code-bg);padding:1px 5px;border-radius:4px;overflow-wrap:anywhere}
+.btns{display:flex;flex-wrap:wrap;gap:10px;margin:20px 0 4px}
+.btn{display:inline-block;padding:10px 16px;border-radius:8px;border:1px solid var(--line);background:var(--soft);text-decoration:none;font-weight:600;min-height:44px}
+.btn.primary{background:var(--accent);border-color:var(--accent);color:var(--bg)}
+footer{margin-top:40px;color:var(--muted);font-size:14px;border-top:1px solid var(--line);padding-top:16px}
+</style></head>
+<body><main>
+<p class="code">Members only</p>
+<h1>This part of lns://${safeName} is for members</h1>
+<p class="lead">Members' pages open in the Names Browser or the Names app, for people who hold a ticket.</p>
+
+<div class="card">
+<h2 style="margin-top:0">Open it in the Names Browser</h2>
+<p>The address is <code>${escapeNoticeHtml(lnsUri)}</code>. If you hold a ticket, the page opens there with no extra step.</p>
+<div class="btns">
+<a class="btn primary" href="${escapeNoticeHtml(lnsUri)}">Open in the Names Browser</a>
+<a class="btn" href="/">Back to the public site</a>
+</div>
+</div>
+
+<h2>Why it doesn't open here</h2>
+<p>Members' pages are encrypted, and only a ticket holder's app can open them. This web gateway holds no keys and never unlocks them, so it shows this page instead.</p>
+<p>No ticket yet? The Names Browser shows how to get one on the members' page itself. <a href="https://web.lnsweb.online/">Read how LNS web works</a>.</p>
+
+<footer>This web gateway never shows members' pages.${reportPart}</footer>
+</main></body></html>
+`;
+}
+
+// ---------------------------------------------------------------------------
 // Local publisher seed & state helpers (never stored inside `folder`)
 // ---------------------------------------------------------------------------
 

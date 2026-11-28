@@ -207,6 +207,14 @@ Add one `"icon"` field to `lns.json` to drive both the `https://` favicon and th
 - **Fallback when `icon` is omitted:** `lns publish` checks `<link rel="icon">` in root `index.html`, then `favicon.png` at the site root. If the fallback file is unusable (for example `.ico`, `.svg`, or over 12 KiB), `lns publish` warns with the exact reason and continues without `--avatar`.
 - **Keeping an existing avatar / `--no-avatar`:** Pass `--no-avatar` to disable setting `--avatar`. Whenever `--avatar` is omitted (because of `--no-avatar` or no usable icon), any avatar the name already has on chain is kept untouched.
 
+### Members-only folders (`gate`)
+
+`"gate": { "collection": "<64 hex>", "paths": ["members/"] }` encrypts those folders for holders of the collection's ticket NFT (LNS gate v1). `lns publish` runs the accessibility checks on the plaintext first, then encrypts each gated file (AES-256-GCM, opaque `g-<hex>.bin` names, an encrypted `lns-gate.map` per folder), writes `lns-gate.ring` (the epoch key wrapped to every live ticket's holder key; expired tickets get none) and sets `gate=nft`, `gate.collection`, `gate.paths` on the record. It starts a new epoch whenever the live holders change, and prints the `lez-nft set-head-commit` call for the collection's creator. Public paths are unchanged.
+
+- `seedFile` (default `.lns-gate-seed`) and `stateFile` (`.lns-gate-state.json`) stay outside the site folder; keep the seed private.
+- `holdersFile` (`.lns-gate-holders.json`): the live tickets `[{ tokenId, serial, holderKey, expires }]`. For now this file is written by hand or a script; reading it from the chain is still to do.
+- **https:** `https.command` deploys the local folder as it is, members' pages in plain text included. On a gated site `lns publish` refuses to run it unless you leave the gated folders out of that deploy and set `"httpsExcludesGated": true` in `gate`; otherwise publish with `--lns-only`. The HTTPS gateway never shows members' pages (see GATEWAY.md).
+
 ### LNS static versions of JS pages (`lns.replace` & `lns.excludeScripts`)
 
 Because the LNS Browser runs no page code, pages that render via JavaScript on `https://` (such as an apps directory or explorer) can declare static LNS-only replacements in `lns.json`:

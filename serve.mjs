@@ -31,7 +31,13 @@ import {
   sha256Hex,
 } from "./derive.mjs";
 import { FloodBusyError, FloodGuard, LruCache, SingleFlight } from "./flood.mjs";
-import { matchGatedRequestPath, parseGateProfileTexts } from "./gate.mjs";
+import {
+  buildMembersOnlyPage as buildGateNoticePage,
+  GATE_FILE_MAGIC,
+  GATE_RING_MAGIC,
+  matchGatedRequestPath,
+  parseGateProfileTexts,
+} from "./gate.mjs";
 import { loadGatewayConfig } from "./gateway-config.mjs";
 import {
   isBinaryDownloadPath,
@@ -633,47 +639,18 @@ function sendNoSitePage(req, res) {
   }
 }
 
-/**
- * Static, zero-JS, CDN-cached "Members only" notice served for paths under `gate.paths`.
- * The HTTPS gateway never holds keys, runs no page code, and never unlocks gated content.
- */
+/** The members-only notice (built in gate.mjs) with this gateway's abuse report link. */
 export function buildMembersOnlyPage({ name, gatedPath = "/", abuseUrl = "" }) {
-  const safeName = escapeHtml(name);
-  const cleanGated = String(gatedPath || "/").startsWith("/") ? String(gatedPath || "/") : `/${gatedPath}`;
-  const safeGated = escapeHtml(cleanGated);
-  const lnsUri = `lns://${safeName}${safeGated}`;
-  const reportHref = appendNameToAbuseUrl(abuseUrl, name);
-  const reportPart = reportHref
-    ? ` <a href="${escapeAttr(reportHref)}" rel="noopener noreferrer">Report abuse</a>.`
-    : "";
-  return `<!doctype html>
-<html lang="en"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Members only · lns://${safeName}</title>
-<style>
-:root{--bg:#fbfaf7;--surface:#fff;--ink:#1c2230;--muted:#5a6373;--line:#e2ded5;--accent:#1d5bbf;--code-bg:#eeebe4}
-@media (prefers-color-scheme:dark){:root{--bg:#13151a;--surface:#191c22;--ink:#e4e7ec;--muted:#9aa3b1;--line:#2b3039;--accent:#84b2ff;--code-bg:#222731}}
-*{box-sizing:border-box}
-body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.6 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
-main{max-width:600px;margin:0 auto;padding:56px 20px 64px}
-.tag{font:600 13px/1 ui-monospace,"SF Mono",Menlo,Consolas,monospace;letter-spacing:.08em;color:var(--muted);text-transform:uppercase}
-h1{font-size:28px;line-height:1.25;margin:10px 0 12px}
-.card{background:var(--surface);border:1px solid var(--line);border-radius:10px;padding:18px 20px;margin:18px 0}
-code{font:14px ui-monospace,"SF Mono",Menlo,Consolas,monospace;background:var(--code-bg);padding:2px 6px;border-radius:4px}
-a{color:var(--accent);text-underline-offset:3px}
-footer{margin-top:32px;color:var(--muted);font-size:14px;border-top:1px solid var(--line);padding-top:14px}
-</style></head>
-<body><main>
-<p class="tag">Members only</p>
-<h1>Members only</h1>
-<div class="card">
-<p>Open <code>${lnsUri}</code> in the Names Browser.</p>
-<p>This area is encrypted for ticket holders. The HTTPS gateway cannot unlock members-only pages and never holds keys.</p>
-</div>
-<p><a href="/">Back to lns://${safeName}</a></p>
-<footer>Verified static gateway notice (no scripts, no unlock on HTTPS).${reportPart}</footer>
-</main></body></html>
-`;
+  return buildGateNoticePage({ name, gatedPath, reportHref: appendNameToAbuseUrl(abuseUrl, name) });
+}
+
+const GATE_RING_PATH_RE = /^\/lns-gate\.ring(?:\.\d+)?$/;
+
+/** True when `bytes` start with the gate file (`LNSG1`) or ring (`LNSR1`) magic. */
+export function isGateCiphertext(bytes) {
+  if (!bytes || bytes.length < GATE_FILE_MAGIC.length) return false;
+  const head = Buffer.from(bytes.buffer, bytes.byteOffset, GATE_FILE_MAGIC.length);
+  return head.equals(GATE_FILE_MAGIC) || head.equals(GATE_RING_MAGIC);
 }
 
 function sendMembersOnlyPage(req, res, { name, gatedPath, abuseUrl }) {
@@ -1722,6 +1699,13 @@ export function createGatewayHandler({
       resolveAssetUrl = null,
     },
   ) {
+    // Gate ciphertext (`LNSG1`) or a ring (`LNSR1`) is never served as a page or a download over HTTPS, even when
+    // the record's `gate.*` texts are missing or wrong: the notice goes out instead. Apps use the raw route.
+    if (isGateCiphertext(rawBytes)) {
+      const dir = String(sitePath || "/").replace(/[^/]*$/, "") || "/";
+      sendMembersOnlyPage(req, res, { name, gatedPath: dir, abuseUrl: config.abuseUrl });
+      return;
+    }
     assertNotRefusedActiveAsset(sitePath);
     // Content-Type comes ONLY from the extension allowlist (never manifest / Storage / sniffing).
     const served = forceHtml
@@ -2075,7 +2059,11 @@ export function createGatewayHandler({
       // "Members only" notice on HTTPS (no scripts, no unlock, no keys on the gateway).
       const gateInfo = parseGateProfileTexts(texts);
       if (gateInfo.enabled) {
-        const matchedGatePath = matchGatedRequestPath(reqPath, gateInfo.paths);
+        // The ring files at the site root (`lns-gate.ring`, `lns-gate.ring.<n>`) are for apps, which read them
+        // through the raw route; over HTTPS they get the notice too.
+        const matchedGatePath = GATE_RING_PATH_RE.test(reqPath)
+          ? `/${gateInfo.paths[0]}`
+          : matchGatedRequestPath(reqPath, gateInfo.paths);
         if (matchedGatePath) {
           sendMembersOnlyPage(req, res, {
             name,

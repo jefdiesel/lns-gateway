@@ -702,7 +702,7 @@ test("gateway serves static CDN-cached members-only notice for gated paths and k
       assert.equal(res.headers["cache-control"], CACHE_CONTROL_SHORT);
       assert.match(res.headers["content-security-policy"], /script-src 'none'/);
       assert.match(res.text, /Members only/);
-      assert.match(res.text, /Open <code>lns:\/\/alice\/members\/<\/code> in the Names Browser\./);
+      assert.match(res.text, /href="lns:\/\/alice\/members\/">Open in the Names Browser</);
       assert.equal(res.text.includes("Private essay"), false);
       assert.equal(res.text.includes("LNSG1"), false);
     }
@@ -763,6 +763,276 @@ test("gateway serves static CDN-cached members-only notice for gated paths and k
       paths: ["members/"],
     });
     assert.deepEqual(normalizeGatePaths(["/members", "vip/"]), ["members/", "vip/"]);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// HTTPS never shows members' pages: bypass attempts, missing gate texts, snapshots, https deploy
+// ---------------------------------------------------------------------------
+
+/** Publishes a gated site to the fake storage and returns a gateway whose record carries `texts`. */
+async function gatedGateway({ withGateTexts }) {
+  const dir = await mkdtemp(join(tmpdir(), "lns-gate-https-"));
+  await mkdir(join(dir, "members"), { recursive: true });
+  await writeFile(join(dir, "index.html"), cleanPage("Alice", "<h1>Public Front Page</h1>"), "utf-8");
+  await writeFile(join(dir, "members", "index.html"), cleanPage("Members", "<p>Private essay.</p>"), "utf-8");
+  const aliceKeys = generateHolderKeyPair();
+  const epochKey = deriveEpochKey(COLLECTION_ID, Buffer.from(SEED_HEX, "hex"), 1, 64);
+  const fake = createFakeStorageEnv();
+  const storage = new StorageClient(FAKE_STORAGE_API, { fetchImpl: fake.fetchImpl });
+  const pub = await publishSite(dir, "alice", {
+    storage,
+    noDiff: true,
+    gate: {
+      collection: COLLECTION_ID,
+      paths: ["members/"],
+      epoch: 1,
+      epochKey,
+      holders: [{ tokenId: TOKEN_ALICE, serial: 1, holderKey: aliceKeys.publicKey, expires: null }],
+    },
+  });
+  await rm(dir, { recursive: true, force: true });
+  const fastDerive = (name) => deriveFromMaster(sha256Bytes(Buffer.from(`gw-test:${name}`, "utf-8")));
+  const { id, key } = fastDerive("alice");
+  const texts = { cid: pub.rootCid, "cid.sha256": pub.rootSha256, "cid.type": "links" };
+  if (withGateTexts) Object.assign(texts, { gate: "nft", "gate.collection": COLLECTION_ID, "gate.paths": "members/" });
+  const accounts = new Map([
+    [
+      recordAddress(DEFAULT_CONFIG.registry, id),
+      encodeNameRecord({ version: 6, sealed: seal(key, encodeProfile({ name: "alice", texts }), "record") }),
+    ],
+  ]);
+  const fetchImpl = async (url, init = {}) => {
+    if (String(url) === FAKE_RPC_URL) {
+      const body = JSON.parse(init.body || "{}");
+      const { account_id, program_account_id } = body.params[0];
+      const stateBytes = accounts.get(account_id);
+      const result = stateBytes ? { data: { actor_states: { [program_account_id]: Array.from(stateBytes) } } } : null;
+      return new Response(JSON.stringify({ jsonrpc: "2.0", id: body.id, result }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+    return fake.fetchImpl(url, init);
+  };
+  const gateway = createGatewayHandler({
+    configOverrides: { domain: "nameswallet.app", sequencer: FAKE_RPC_URL, storageApi: FAKE_STORAGE_API },
+    fetchImpl,
+    deriveFn: fastDerive,
+  });
+  const membersList = parseLinksList(
+    new TextDecoder().decode(fake.blobs.get(parseLinksList(pub.rootText).byName["members"].cid).bytes),
+  );
+  return { gateway, pub, membersList };
+}
+
+function assertNoticeOrRefusal(res, label) {
+  assert.notEqual(res.body.subarray(0, 5).toString("latin1"), "LNSG1", `${label}: ciphertext served`);
+  assert.notEqual(res.body.subarray(0, 5).toString("latin1"), "LNSR1", `${label}: ring served`);
+  assert.equal(res.text.includes("Private essay"), false, `${label}: plaintext served`);
+  assert.ok(res.status === 200 || res.status === 404, `${label}: status ${res.status}`);
+  if (res.status === 200) assert.match(res.text, /Members only/, label);
+}
+
+test("gateway notice has the no-site look, a real lns:// link, and holds against path tricks, HEAD and Range", async () => {
+  const { gateway, membersList } = await gatedGateway({ withGateTexts: true });
+  const host = "alice.nameswallet.app";
+  const notice = await invokeGateway(gateway, { host, path: "/members/" });
+  assert.equal(notice.status, 200);
+  assert.match(notice.text, /<a class="btn primary" href="lns:\/\/alice\/members\/">Open in the Names Browser<\/a>/);
+  assert.match(notice.text, /--accent:#1d5bbf/, "same palette as the no-site page");
+  assert.match(notice.text, /<html lang="en">/);
+  assert.equal(/<script/i.test(notice.text), false);
+  assert.match(notice.headers["content-security-policy"], /script-src 'none'/);
+
+  const opaque = membersList.entries.find((e) => e.name.startsWith("g-")).name;
+  const tricks = [
+    "/members/index.html",
+    `/members/${opaque}`,
+    "/%6Dembers/",
+    "/%6dembers/index.html",
+    "//members/",
+    "/members//index.html",
+    "/members/../members/index.html",
+    "/./members/",
+    "/Members/",
+    "/MEMBERS/index.html",
+    "/members/%2e%2e/members/",
+    "/lns-gate.ring",
+    `/members/${GATE_MAP_FILENAME}`,
+  ];
+  for (const path of tricks) {
+    assertNoticeOrRefusal(await invokeGateway(gateway, { host, path }), path);
+  }
+  const head = await invokeGateway(gateway, { method: "HEAD", host, path: "/members/index.html" });
+  assert.equal(head.status, 200);
+  assert.equal(head.body.length, 0);
+  assert.match(head.headers["content-type"], /text\/html/);
+  const ranged = await invokeGateway(gateway, { host, path: `/members/${opaque}`, headers: { Range: "bytes=0-4" } });
+  assert.equal(ranged.status, 200, "a Range request gets the whole notice, never a slice of ciphertext");
+  assert.equal(ranged.headers["content-range"], undefined);
+  assertNoticeOrRefusal(ranged, "range");
+
+  // The public part of the same site is unaffected.
+  const home = await invokeGateway(gateway, { host, path: "/" });
+  assert.equal(home.status, 200);
+  assert.match(home.text, /Public Front Page/);
+});
+
+test("ciphertext never loads over HTTPS even when the record lacks the gate texts", async () => {
+  const { gateway, membersList } = await gatedGateway({ withGateTexts: false });
+  const host = "alice.nameswallet.app";
+  const opaque = membersList.entries.find((e) => e.name.startsWith("g-")).name;
+  for (const path of [`/members/${opaque}`, `/members/${GATE_MAP_FILENAME}`, "/lns-gate.ring"]) {
+    const res = await invokeGateway(gateway, { host, path });
+    assertNoticeOrRefusal(res, path);
+  }
+  const home = await invokeGateway(gateway, { host, path: "/" });
+  assert.equal(home.status, 200);
+  assert.match(home.text, /Public Front Page/);
+  // The raw route still hands apps the ciphertext bytes.
+  const raw = await invokeGateway(gateway, { host, path: `/.lns/raw/${membersList.byName[opaque].cid}` });
+  assert.equal(raw.status, 200);
+  assert.equal(raw.body.subarray(0, 5).toString("latin1"), "LNSG1");
+});
+
+test("static snapshots drop members' files and the ring, and put the notice in each gated folder", async () => {
+  const { stripGatedFromSnapshot } = await import("../snapshot.mjs");
+  const files = new Map([
+    ["/index.html", Buffer.from("<p>public</p>")],
+    ["/members/index.html", Buffer.from("<p>Private essay.</p>")],
+    ["/members/g-0011223344556677.bin", Buffer.concat([GATE_FILE_MAGIC, Buffer.alloc(40)])],
+    ["/lns-gate.ring", Buffer.concat([GATE_RING_MAGIC, Buffer.alloc(80)])],
+    ["/other/stray.bin", Buffer.concat([GATE_FILE_MAGIC, Buffer.alloc(40)])],
+  ]);
+  const gated = stripGatedFromSnapshot(
+    { name: "alice", files },
+    { gate: "nft", "gate.collection": COLLECTION_ID, "gate.paths": "members/" },
+  );
+  assert.deepEqual([...gated.files.keys()].sort(), ["/index.html", "/members/index.html"]);
+  const notice = gated.files.get("/members/index.html").toString("utf-8");
+  assert.match(notice, /Members only/);
+  assert.equal(notice.includes("Private essay"), false);
+  // No gate texts: ciphertext is still dropped, everything else stays.
+  const ungated = stripGatedFromSnapshot({ name: "alice", files }, {});
+  assert.deepEqual([...ungated.files.keys()].sort(), ["/index.html", "/members/index.html"]);
+});
+
+test("lns publish refuses the plaintext https deploy on a gated site unless lns.json says it leaves the gated folders out", async () => {
+  const workDir = await mkdtemp(join(tmpdir(), "lns-gate-https-cfg-"));
+  try {
+    const repoDir = await realpath(workDir);
+    await mkdir(join(repoDir, "site", "members"), { recursive: true });
+    await writeFile(join(repoDir, "site", "index.html"), cleanPage("Alice", "<h1>Home</h1>"), "utf-8");
+    await writeFile(join(repoDir, "site", "members", "index.html"), cleanPage("Members", "<p>Private essay.</p>"), "utf-8");
+    const base = {
+      name: "alice",
+      folder: "site",
+      storage: FAKE_STORAGE_HOST,
+      rpc: FAKE_RPC_URL,
+      https: { url: "https://alice.example", command: "./deploy.sh" },
+    };
+    const cfgPath = join(repoDir, "lns.json");
+    await writeFile(cfgPath, JSON.stringify({ ...base, gate: { collection: COLLECTION_ID, paths: ["members/"] } }), "utf-8");
+    const ran = [];
+    const runCommand = async (cmd) => {
+      ran.push(cmd);
+      return { code: 0 };
+    };
+    for (const httpsOnly of [false, true]) {
+      await assert.rejects(
+        () => singlePublish({ configPath: cfgPath, cwd: repoDir, dryRun: true, httpsOnly, yes: true, runCommand, log: () => {} }),
+        /members-only folders \(\/members\/\).*plain text.*httpsExcludesGated.*Nothing was uploaded/s,
+      );
+    }
+    assert.deepEqual(ran, [], "the https command never ran");
+    const cfg = await loadConfig(cfgPath);
+    assert.equal(cfg.gate.httpsExcludesGated, false);
+    await writeFile(
+      cfgPath,
+      JSON.stringify({ ...base, gate: { collection: COLLECTION_ID, paths: ["members/"], httpsExcludesGated: true } }),
+      "utf-8",
+    );
+    assert.equal((await loadConfig(cfgPath)).gate.httpsExcludesGated, true);
+  } finally {
+    await rm(workDir, { recursive: true, force: true });
+  }
+});
+
+test("epoch chain vectors match lez_nft_core (head_commit, prev_epoch_key)", () => {
+  const k = Buffer.alloc(32, 0x42);
+  assert.equal(computeHeadCommitHex(k), "00a2a6447c79de1fa487e0d191b76b89a73646852c6ff648a03ee990a2cdafd4");
+  assert.equal(prevEpochKey(k).toString("hex"), "d14e5de090252a2f1417b8e8aba4e3e8e9ca82381672c761f5fb24142abbc14a");
+});
+
+test("a real snapshot of a gated site keeps its public pages and never writes members' files", async () => {
+  const { fetchAndVerifySite } = await import("../snapshot.mjs");
+  const dir = await mkdtemp(join(tmpdir(), "lns-gate-snap-"));
+  try {
+    await mkdir(join(dir, "members"), { recursive: true });
+    await writeFile(join(dir, "index.html"), cleanPage("Alice", "<h1>Public Front Page</h1>"), "utf-8");
+    await writeFile(join(dir, "members", "index.html"), cleanPage("Members", "<p>Private essay.</p>"), "utf-8");
+    const keys = generateHolderKeyPair();
+    const fake = createFakeStorageEnv();
+    const storage = new StorageClient(FAKE_STORAGE_API, { fetchImpl: fake.fetchImpl });
+    const pub = await publishSite(dir, "alice", {
+      storage,
+      noDiff: true,
+      gate: {
+        collection: COLLECTION_ID,
+        paths: ["members/"],
+        epoch: 1,
+        epochKey: deriveEpochKey(COLLECTION_ID, Buffer.from(SEED_HEX, "hex"), 1, 64),
+        holders: [{ tokenId: TOKEN_ALICE, serial: 1, holderKey: keys.publicKey, expires: null }],
+      },
+    });
+    const { id, key } = await deriveName("alice");
+    const texts = {
+      cid: pub.rootCid,
+      "cid.sha256": pub.rootSha256,
+      "cid.type": "links",
+      gate: "nft",
+      "gate.collection": COLLECTION_ID,
+      "gate.paths": "members/",
+    };
+    const accounts = new Map([
+      [
+        recordAddress(DEFAULT_CONFIG.registry, id),
+        encodeNameRecord({ version: 6, sealed: seal(key, encodeProfile({ name: "alice", texts }), "record") }),
+      ],
+    ]);
+    const fetchImpl = async (url, init = {}) => {
+      if (String(url) === FAKE_RPC_URL) {
+        const body = JSON.parse(init.body || "{}");
+        const { account_id, program_account_id } = body.params[0];
+        const stateBytes = accounts.get(account_id);
+        const result = stateBytes ? { data: { actor_states: { [program_account_id]: Array.from(stateBytes) } } } : null;
+        return new Response(JSON.stringify({ jsonrpc: "2.0", id: body.id, result }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      return fake.fetchImpl(url, init);
+    };
+    const site = await fetchAndVerifySite("alice", {
+      sequencer: FAKE_RPC_URL,
+      registry: DEFAULT_CONFIG.registry,
+      storage,
+      fetchImpl,
+    });
+    const paths = [...site.files.keys()].sort();
+    assert.ok(paths.includes("/index.html"));
+    assert.ok(paths.includes("/members/index.html"));
+    assert.equal(paths.some((p) => p.startsWith("/members/") && p !== "/members/index.html"), false, paths.join(","));
+    assert.equal(paths.some((p) => p.startsWith("/lns-gate.ring")), false);
+    for (const [p, bytes] of site.files) {
+      assert.equal(bytes.subarray(0, 5).toString("latin1") === "LNSG1", false, p);
+      assert.equal(bytes.includes(Buffer.from("Private essay")), false, p);
+    }
+    assert.match(site.files.get("/members/index.html").toString("utf-8"), /Members only/);
+    assert.match(site.files.get("/index.html").toString("utf-8"), /Public Front Page/);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
