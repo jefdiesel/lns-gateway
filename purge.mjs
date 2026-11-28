@@ -4,7 +4,7 @@
 // Complete no-op when `GATEWAY_CF_ZONE` or `GATEWAY_CF_TOKEN_FILE` is unset.
 
 import { readFile } from "node:fs/promises";
-import { canonicalizePathString, isValidName, readJsonCapped } from "./derive.mjs";
+import { canonicalizePathString, isValidName, nameToGatewaySubdomain, readJsonCapped } from "./derive.mjs";
 import { DEFAULT_GATEWAY_DOMAIN, validateGatewayDomain, validateSequencerUrl } from "./gateway-config.mjs";
 
 export const CLOUDFLARE_PURGE_BATCH_SIZE = 30;
@@ -27,7 +27,7 @@ export function buildPurgeUrls(name, domain, paths = ["/"]) {
     throw new Error(`Invalid LNS name for cache purge: ${name}`);
   }
   const cleanDomain = validateGatewayDomain(domain);
-  const origin = `https://${cleanName}.${cleanDomain}`;
+  const origin = `https://${nameToGatewaySubdomain(cleanName)}.${cleanDomain}`;
   const urls = new Set([`${origin}/`]);
 
   for (const rawPath of Array.isArray(paths) ? paths : ["/"]) {
@@ -227,7 +227,7 @@ export async function purgeGatewayHost(
     };
   }
 
-  const host = `${cleanName}.${cleanDomain}`;
+  const host = `${nameToGatewaySubdomain(cleanName)}.${cleanDomain}`;
   let token = "";
   try {
     token = (await readFile(cleanTokenFile, "utf-8")).trim();

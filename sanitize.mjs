@@ -2,7 +2,7 @@
 // Enforces zero external subresources, script-src 'none' (shared origin safety),
 // lns:// -> /lns/<name>/ link rewriting, strict CSP meta tag, and verification header bar.
 
-import { canonicalizePathString, normalizeSitePath, parseLnsUrl } from "./derive.mjs";
+import { canonicalizePathString, nameToGatewaySubdomain, normalizeSitePath, parseLnsUrl } from "./derive.mjs";
 
 export const GATEWAY_CSP = [
   "default-src 'none'",
@@ -205,7 +205,7 @@ export function rewriteHref(
         }
         const dom = String(gatewayDomain || "").trim().toLowerCase();
         if (!dom) return null;
-        return `https://${parsed.name}.${dom}${parsed.path}${frag}`;
+        return `https://${nameToGatewaySubdomain(parsed.name)}.${dom}${parsed.path}${frag}`;
       }
       return `/lns/${parsed.name}${parsed.path}${frag}`;
     } catch {

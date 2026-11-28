@@ -82,7 +82,10 @@ export function formatNamesCliCommand(namesBin, args) {
   return [shellQuoteArg(namesBin), ...args.map(shellQuoteArg)].join(" ");
 }
 
-export function buildNamesProfileArgs(name, { rootCid, rootSha256, avatar = null }) {
+export function buildNamesProfileArgs(
+  name,
+  { rootCid, rootSha256, avatar = null, discover = "keep", alreadyListed = false } = {},
+) {
   const args = ["profile", name, "--cid", rootCid];
   if (rootSha256) {
     args.push("--set", `cid.sha256=${rootSha256}`);
@@ -90,6 +93,15 @@ export function buildNamesProfileArgs(name, { rootCid, rootSha256, avatar = null
   args.push("--set", "cid.type=links");
   if (avatar) {
     args.push("--avatar", avatar);
+  }
+  // Only flags every `names` CLI has: `--set discover=off` (the 0.4 CLI also sends the
+  // sites-directory Remove when the name is listed, so no separate unlist flag is needed)
+  // and `--clear discover` to opt back in. `alreadyListed` is kept for callers and logs.
+  void alreadyListed;
+  if (discover === false) {
+    args.push("--set", "discover=off");
+  } else if (discover === "on") {
+    args.push("--clear", "discover");
   }
   return args;
 }
@@ -182,6 +194,19 @@ export async function loadConfig(configPathOrDir, overrides = {}) {
 
   const title = typeof parsed.title === "string" && parsed.title.trim() ? parsed.title.trim() : null;
 
+  let discover = undefined;
+  if (overrides.discover !== undefined) {
+    if (typeof overrides.discover !== "boolean") {
+      throw new Error(`${configPath}: "discover" override must be a boolean`);
+    }
+    discover = overrides.discover;
+  } else if (parsed.discover !== undefined) {
+    if (typeof parsed.discover !== "boolean") {
+      throw new Error(`${configPath}: "discover" must be a boolean (true or false)`);
+    }
+    discover = parsed.discover;
+  }
+
   const rawIcon = overrides.icon !== undefined ? overrides.icon : parsed.icon;
   let icon = null;
   if (rawIcon !== undefined && rawIcon !== null) {
@@ -268,6 +293,7 @@ export async function loadConfig(configPathOrDir, overrides = {}) {
     names,
     https,
     title,
+    discover,
     icon,
     lns,
     maxFiles: parsePositiveInt(parsed.maxFiles, DEFAULT_MAX_SITE_FILES),
@@ -894,6 +920,7 @@ export async function verifyPublishedSite({
   now = Date.now(),
   lnsOnly = false,
   httpsOnly = false,
+  expectedDiscover = undefined,
 } = {}) {
   let httpsInfo = null;
   let lnsInfo = null;
@@ -948,7 +975,14 @@ export async function verifyPublishedSite({
       record && (!expectedSha256 || (record.cidSha256 && record.cidSha256.toLowerCase() === expectedSha256.toLowerCase())),
     );
     const typeMatches = Boolean(record && record.cidType === "links");
-    const lnsOk = !chainError && cidMatches && shaMatches && typeMatches;
+    const isDiscoverOff = String(record?.texts?.discover || "").trim().toLowerCase() === "off";
+    const discoverMatches =
+      expectedDiscover === undefined || !record
+        ? true
+        : expectedDiscover
+          ? !isDiscoverOff
+          : isDiscoverOff;
+    const lnsOk = !chainError && cidMatches && shaMatches && typeMatches && discoverMatches;
 
     let reason = null;
     if (chainError) {
@@ -963,6 +997,10 @@ export async function verifyPublishedSite({
       reason = `on-chain cid.sha256 is ${record.cidSha256 || "missing"}, expected ${expectedSha256}`;
     } else if (!typeMatches) {
       reason = `on-chain cid.type is ${JSON.stringify(record.cidType)}, expected "links"`;
+    } else if (!discoverMatches) {
+      reason = expectedDiscover
+        ? `on-chain record still has discover=off, expected discoverable`
+        : `on-chain record does not have discover=off`;
     }
 
     lnsInfo = {
@@ -1274,6 +1312,26 @@ export async function singlePublish({
     }
   }
 
+  // Discovery defaults ON for published sites; honours `"discover": false` / `--no-discover` and
+  // preserves an existing on-chain `discover=off` unless explicitly overridden with `--discover` / `"discover": true`.
+  const currentDiscoverOff = String(currentOnChain?.texts?.discover || "").trim().toLowerCase() === "off";
+  const alreadyListed = currentOnChain?.siteListed !== undefined && currentOnChain?.siteListed !== null;
+  const effectiveDiscover =
+    cfg.discover === false ? false : cfg.discover === true ? true : !currentDiscoverOff;
+  if (cfg.discover === false) {
+    log("  Discovery: OFF (discover=off; site stays unlisted)");
+  } else if (cfg.discover === undefined && currentDiscoverOff) {
+    log("  Discovery: OFF (preserving existing discover=off; pass --discover to list)");
+  } else {
+    log("  Discovery: ON (site will appear in the public LNS sites directory; pass --no-discover to opt out)");
+  }
+  const discoverArg =
+    !effectiveDiscover && (!currentDiscoverOff || alreadyListed)
+      ? false
+      : effectiveDiscover && currentDiscoverOff
+        ? "on"
+        : "keep";
+
   let rootCid = null;
   let rootSha256 = null;
   let lnsUnchanged = false;
@@ -1472,6 +1530,8 @@ export async function singlePublish({
     rootCid: displayCid,
     rootSha256: displaySha,
     avatar: avatarArg,
+    discover: discoverArg,
+    alreadyListed,
   });
   const namesDisplayCommand = formatNamesCliCommand(cfg.names, namesArgs);
 
@@ -1635,6 +1695,8 @@ export async function singlePublish({
           typeof currentOnChain.texts.avatar === "string" &&
           currentOnChain.texts.avatar === iconRes.dataUrl,
       );
+    const discoverAlreadyMatches =
+      currentDiscoverOff === !effectiveDiscover && !(alreadyListed && !effectiveDiscover);
     const chainAlreadyMatches = Boolean(
       !dryRun &&
         rootCid &&
@@ -1644,7 +1706,8 @@ export async function singlePublish({
         currentOnChain.cidSha256 &&
         currentOnChain.cidSha256.toLowerCase() === rootSha256.toLowerCase() &&
         currentOnChain.cidType === "links" &&
-        avatarAlreadyMatches,
+        avatarAlreadyMatches &&
+        discoverAlreadyMatches,
     );
     const dryRunAlreadyMatches = Boolean(
       dryRun &&
@@ -1656,7 +1719,8 @@ export async function singlePublish({
         currentOnChain.cidSha256 &&
         currentOnChain.cidSha256.toLowerCase() === rootSha256.toLowerCase() &&
         currentOnChain.cidType === "links" &&
-        avatarAlreadyMatches,
+        avatarAlreadyMatches &&
+        discoverAlreadyMatches,
     );
 
     if (chainAlreadyMatches || dryRunAlreadyMatches) {
@@ -1849,6 +1913,7 @@ export async function singlePublish({
     now: typeof now === "function" ? now() : now,
     lnsOnly,
     httpsOnly,
+    expectedDiscover: effectiveDiscover,
   });
   steps.verify = verify;
 
@@ -1896,6 +1961,7 @@ export function parseSinglePublishArgs(argv) {
     strict: false,
     noAvatar: false,
     noA11y: false,
+    discover: undefined,
     json: false,
     help: false,
     config: null,
@@ -1945,6 +2011,10 @@ export function parseSinglePublishArgs(argv) {
       flags.noAvatar = true;
     } else if (arg === "--no-a11y") {
       flags.noA11y = true;
+    } else if (arg === "--no-discover") {
+      flags.discover = false;
+    } else if (arg === "--discover") {
+      flags.discover = true;
     } else if (arg === "--json") {
       flags.json = true;
     } else if (arg === "--config") {
@@ -1983,6 +2053,8 @@ export function formatSinglePublishUsage() {
     "  --strict           Treat LNS browser compatibility warnings and accessibility errors as blocking",
     "  --no-a11y          Skip the accessibility checks (contrast, headings, names, lang/title/zoom)",
     "  --no-avatar        Disable setting --avatar on the names profile update (keeps existing avatar)",
+    "  --no-discover      Set discover=off so this site stays out of the public LNS sites directory",
+    "  --discover         Explicitly opt back into the public LNS sites directory (clears discover=off)",
     "  --icon <PATH>      Override site icon path (used as https favicon and LNS avatar)",
     "  --config <PATH>    Path to lns.json (default: ./lns.json)",
     "  --storage <URL>    Override Logos Storage API URL (with or without /api/storage/v1)",
@@ -2028,6 +2100,7 @@ export async function runSinglePublishCli(
   if (flags.registry !== undefined) overrides.registry = flags.registry;
   if (flags.names !== undefined) overrides.names = flags.names;
   if (flags.icon !== undefined) overrides.icon = flags.icon;
+  if (flags.discover !== undefined) overrides.discover = flags.discover;
 
   const lines = [];
   const collectLog = flags.json ? (line) => lines.push(line) : log;

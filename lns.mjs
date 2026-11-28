@@ -35,6 +35,8 @@ function splitPositionalAndFlags(argv) {
           key === "strict" ||
           key === "no-avatar" ||
           key === "no-a11y" ||
+          key === "no-discover" ||
+          key === "discover" ||
           key === "no-diff" ||
           key === "onchain" ||
           key === "json" ||

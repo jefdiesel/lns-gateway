@@ -127,6 +127,7 @@ Place `lns.json` at the root of your site repository:
 | `https.url` | Unless `--lns-only` | Public `https://` base URL where the site is served (for example `"https://nameswallet.app"`). Verified via `/.well-known/lns.json` and one page fetch. |
 | `https.command` | Unless `--lns-only` | Your own deploy command run in the repo root with `LNS_ROOT_CID` and `LNS_ROOT_SHA256` set in its environment. Its exit code decides success. |
 | `title` | No | Optional `# title` header written on the root `lns-links/1` list. |
+| `discover` | No | `true` or `false` (default: leave as it is; a new site is listed). `false` adds `discover=off` to the profile (`names profile --set discover=off`), so the 0.4 registry takes the site out of the public sites directory; `true` removes it again (`--clear discover`). The HTTPS gateway serves the site either way. CLI flags: `--no-discover` / `--discover`. |
 | `maxFiles` / `maxBytes` / `maxFileBytes` | No | Optional safety limits checked before upload (defaults: 2,000 files, 200 MiB total, 100 MiB per file). |
 
 ### What `lns publish` does (in order)

@@ -1908,9 +1908,12 @@ export function createGatewayHandler({
         return;
       }
 
-      // Blocklist check by name BEFORE Argon2id or LEZ lookup
+      // Blocklist check by name BEFORE Argon2id or LEZ lookup (for subnames, also block if parent is blocked)
       await blocklist.maybeReload();
-      if (blocklist.isNameBlocked(name).blocked) {
+      if (
+        blocklist.isNameBlocked(name).blocked ||
+        (hostInfo.parent && blocklist.isNameBlocked(hostInfo.parent).blocked)
+      ) {
         sendStatusPage(req, res, {
           status: 451,
           title: "Site removed",

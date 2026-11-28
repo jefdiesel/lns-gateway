@@ -2,7 +2,7 @@
 // Includes the plan's infrastructure/trust/auth/abuse labels plus every top-level
 // path and host the main site uses today, and blocks Punycode (`xn--*`).
 
-import { isValidName } from "./derive.mjs";
+import { gatewaySubdomainToName } from "./derive.mjs";
 import { validateGatewayDomain } from "./gateway-config.mjs";
 
 const PLAN_INFRA_LABELS = [
@@ -204,16 +204,33 @@ export function parseGatewayHost(hostHeader, gatewayDomain) {
   if (prefix.startsWith("xn--")) {
     return { ok: false, status: 404, reason: "punycode" };
   }
-  if (!isValidName(prefix)) {
+  const parsed = gatewaySubdomainToName(prefix);
+  if (!parsed) {
     return { ok: false, status: 404, reason: "invalid_label" };
   }
-  if (isReservedLabel(prefix)) {
+  if (parsed.isSubname) {
+    // Subname `label--parent.<domain>` -> `label.parent`: check parent against reserved labels
+    // (so `blog--alice` works even though `blog` is reserved as a top-level phishing lure).
+    if (isReservedLabel(parsed.parent)) {
+      return { ok: false, status: 404, reason: "reserved" };
+    }
+    return {
+      ok: true,
+      name: parsed.name,
+      host: `${prefix}.${domain}`,
+      subdomain: prefix,
+      isSubname: true,
+      label: parsed.label,
+      parent: parsed.parent,
+    };
+  }
+  if (isReservedLabel(parsed.name)) {
     return { ok: false, status: 404, reason: "reserved" };
   }
 
   return {
     ok: true,
-    name: prefix,
+    name: parsed.name,
     host: `${prefix}.${domain}`,
   };
 }

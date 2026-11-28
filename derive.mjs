@@ -1,14 +1,9 @@
-// LNS v5/v6 name derivation, AES-256-GCM sealing, SHA-256, binary codecs, and LEZ 0.4 resolver.
+// LNS v5–v8 name derivation, AES-256-GCM sealing, SHA-256, binary codecs, and LEZ 0.4 resolver.
 // Uses only Node 24+ built-in `node:crypto` (argon2, sha256, aes-256-gcm) and package-free helpers
 // from `lns-browser/basecamp/qml/logic.mjs`. Zero npm dependencies.
 
 import crypto from "node:crypto";
-import {
-  extractSiteInfo,
-  isValidName,
-  normalizeName,
-  parseUrl,
-} from "./browser-logic/logic.mjs";
+import { extractSiteInfo } from "./browser-logic/logic.mjs";
 
 const utf8 = new TextEncoder();
 
@@ -27,6 +22,11 @@ export const ID_DOMAIN = "logos-names/v5/id";
 export const KEY_DOMAIN = "logos-names/v5/key";
 export const NAME_SEED_DOMAIN = "logos-names/v5/name/";
 export const PAGE_SEED_DOMAIN = "logos-names/v5/page/";
+export const TIER_DOMAIN = "logos-names/v7/tier/";
+export const SUBNAME_SEED_DOMAIN = "logos-names/v7/subname/";
+export const SUBPAGE_SEED_DOMAIN = "logos-names/v7/subpage/";
+export const SITE_DIR_HEADER_DOMAIN = "logos-names/v8/sites-meta";
+export const SITE_BUCKET_DOMAIN = "logos-names/v8/sites/";
 export const ASSOCIATED_DATA = Object.freeze({
   record: "logos-names/v5/record",
   page: "logos-names/v5/page",
@@ -38,6 +38,13 @@ export const TAG_LENGTH = 16;
 export const PROFILE_BLOCK = 256;
 export const CID_PATTERN = /^[A-Za-z0-9]{8,128}$/;
 export const GRACE_MS = 2_592_000_000;
+export const MAX_SUBNAME_LEN = 62;
+export const LABEL_PATTERN = /^(?!-)[a-z0-9-]{1,32}(?<!-)$/;
+export const PRICE_TIER_5 = 0;
+export const PRICE_TIER_6_7 = 1;
+export const PRICE_TIER_8_PLUS = 2;
+export const SITE_BUCKETS = 16;
+export const SITE_BUCKET_MAX = 32;
 
 export const DEFAULT_CONFIG = Object.freeze({
   sequencer: "https://lez.nameswallet.app/",
@@ -222,7 +229,73 @@ function fromHex(text) {
   return Uint8Array.from(text.match(/../g) ?? [], (pair) => parseInt(pair, 16));
 }
 
-export { isValidName, normalizeName };
+/** Normalizes a typed LNS name: trims, ASCII-lowercases, strips `lns://`, `lns:`, `@`, and trailing `.lez`. */
+export function normalizeName(input) {
+  const lowered = String(input ?? "")
+    .trim()
+    .replace(/[A-Z]/g, (letter) => letter.toLowerCase());
+  let bare = lowered.startsWith("lns://")
+    ? lowered.slice(6)
+    : lowered.startsWith("lns:")
+      ? lowered.slice(4)
+      : lowered;
+  if (bare.startsWith("@")) bare = bare.slice(1);
+  return bare.endsWith(".lez") ? bare.slice(0, -4) : bare;
+}
+
+/** Single LNS label: 1–32 chars of `[a-z0-9-]`, no leading/trailing `-`, no `--` anywhere. */
+export function isValidLabel(label) {
+  return typeof label === "string" && LABEL_PATTERN.test(label) && !label.includes("--");
+}
+
+/** Splits a one-level subname `label.parent` (total <= 62 chars), or returns `null`. */
+export function splitSubname(name) {
+  if (typeof name !== "string" || name.length > MAX_SUBNAME_LEN) return null;
+  const dot = name.indexOf(".");
+  if (dot < 0 || name.indexOf(".", dot + 1) >= 0) return null;
+  const label = name.slice(0, dot);
+  const parent = name.slice(dot + 1);
+  return isValidLabel(label) && isValidLabel(parent) ? { label, parent } : null;
+}
+
+/** Valid top-level LNS label or one-level subname (`label.parent`, max 62 chars, no `--`). */
+export function isValidName(name) {
+  return isValidLabel(name) || splitSubname(name) !== null;
+}
+
+/** Length-based pricing tier for a top-level name: 0 (<=5), 1 (6–7), 2 (8+). */
+export function priceTierForLen(len) {
+  if (len <= 5) return PRICE_TIER_5;
+  if (len <= 7) return PRICE_TIER_6_7;
+  return PRICE_TIER_8_PLUS;
+}
+
+/** Maps a canonical LNS name (`alice` or `blog.alice`) to its single-label gateway subdomain (`alice` or `blog--alice`). */
+export function nameToGatewaySubdomain(name) {
+  const clean = normalizeName(name);
+  if (!isValidName(clean)) throw new Error(`invalid LNS name: ${name}`);
+  const sub = splitSubname(clean);
+  return sub ? `${sub.label}--${sub.parent}` : clean;
+}
+
+/**
+ * Maps a single gateway subdomain label (`alice` or `blog--alice`) to its canonical LNS name.
+ * Returns `{ name, label, parent, isSubname }` or `null` if invalid (e.g. `xn--*`, multiple `--`, > 63 chars).
+ */
+export function gatewaySubdomainToName(rawLabel) {
+  const label = String(rawLabel ?? "").trim().toLowerCase();
+  if (!label || label.length > 63 || label.includes(".") || label.startsWith("xn--")) return null;
+  if (!label.includes("--")) {
+    return isValidLabel(label) ? { name: label, label, parent: null, isSubname: false } : null;
+  }
+  const parts = label.split("--");
+  if (parts.length !== 2) return null;
+  const [subLabel, parent] = parts;
+  if (!isValidLabel(subLabel) || !isValidLabel(parent)) return null;
+  const name = `${subLabel}.${parent}`;
+  if (name.length > MAX_SUBNAME_LEN) return null;
+  return { name, label: subLabel, parent, isSubname: true };
+}
 
 export function isValidCid(cid) {
   return typeof cid === "string" && CID_PATTERN.test(cid);
@@ -282,31 +355,49 @@ export function canonicalizePathString(path) {
     .join("/");
 }
 
-/** Parses an `lns://` or `cid://` URL and normalizes its path (reusing logic.mjs `parseUrl`). */
+/** Parses an `lns://` or `cid://` URL (including one-level subnames `lns://blog.alice/path`) and normalizes its path. */
 export function parseLnsUrl(raw) {
   const trimmed = String(raw ?? "").trim();
   if (!trimmed) throw new Error("enter an LNS name (e.g. lns://jef) or CID (cid://...)");
 
   const withoutQueryFrag = trimmed.split(/[?#]/)[0];
-  const parsed = parseUrl(withoutQueryFrag);
-  if (!parsed.ok) {
-    throw new Error(parsed.error || `invalid LNS URL: ${trimmed}`);
-  }
-
-  const path = normalizeSitePath(parsed.path);
-  if (parsed.kind === "cid") {
+  if (/^cid:\/\//i.test(withoutQueryFrag)) {
+    const rest = withoutQueryFrag.slice(6);
+    const slash = rest.indexOf("/");
+    const cid = slash === -1 ? rest : rest.slice(0, slash);
+    const rawPath = slash === -1 ? "/" : rest.slice(slash);
+    if (!isValidCid(cid)) throw new Error(`invalid CID: ${cid}`);
+    const path = normalizeSitePath(rawPath);
     return {
       kind: "cid",
-      cid: parsed.cid,
+      cid,
       path,
-      canonical: `cid://${parsed.cid}${path === "/" ? "" : path}`,
+      canonical: `cid://${cid}${path === "/" ? "" : path}`,
     };
   }
+
+  let body = withoutQueryFrag;
+  if (/^lns:\/\//i.test(body)) {
+    body = body.slice(6);
+  } else if (/^lns:/i.test(body)) {
+    body = body.slice(4);
+  } else if (/^[a-z][a-z0-9+.-]*:/i.test(body)) {
+    throw new Error(`unsupported URL scheme: ${trimmed}`);
+  }
+
+  const slash = body.indexOf("/");
+  const hostPart = slash === -1 ? body : body.slice(0, slash);
+  const rawPath = slash === -1 ? "/" : body.slice(slash);
+  const name = normalizeName(hostPart);
+  if (!isValidName(name)) {
+    throw new Error(`invalid LNS name: ${hostPart}`);
+  }
+  const path = normalizeSitePath(rawPath);
   return {
     kind: "lns",
-    name: parsed.name,
+    name,
     path,
-    canonical: `lns://${parsed.name}${path === "/" ? "" : path}`,
+    canonical: `lns://${name}${path === "/" ? "" : path}`,
   };
 }
 
@@ -345,25 +436,46 @@ function argon2idAsync(message, nonce) {
   });
 }
 
-/** Derives `{ id, key }` for a bare LNS name using Node 24+ `node:crypto` Argon2id + SHA-256. */
+/** On-chain v7/v8 slot identifier for a top-level name, bound to its length tier. */
+export function tieredId(baseId, priceTier) {
+  if (!(baseId instanceof Uint8Array) || baseId.length !== 32) throw new Error("name ID must be 32 bytes");
+  return sha256Bytes(concat(utf8.encode(TIER_DOMAIN), Uint8Array.of(priceTier & 0xff), baseId));
+}
+
+/**
+ * Derives `{ id, key, slotId }` (for top-level names) or `{ id, key, parentSlotId }` (for subnames)
+ * using Node 24+ `node:crypto` Argon2id + SHA-256.
+ */
 export async function deriveName(name, { cache = deriveCache, bypassCache = false } = {}) {
   if (!isValidName(name)) throw new Error(`invalid name: ${name}`);
   if (!bypassCache && cache) {
     const cached = cache.get(name);
     if (cached) return cached;
   }
+  const split = splitSubname(name);
   const master = await argon2idAsync(utf8.encode(name), utf8.encode(DERIVE_SALT));
-  const derived = deriveFromMaster(master);
+  const base = deriveFromMaster(master);
+  let derived;
+  if (split === null) {
+    derived = { ...base, slotId: tieredId(base.id, priceTierForLen(name.length)) };
+  } else {
+    const parentDerived = await deriveName(split.parent, { cache, bypassCache });
+    derived = { ...base, parentSlotId: parentDerived.slotId };
+  }
   if (!bypassCache && cache) {
     cache.set(name, derived);
   }
   return derived;
 }
 
+function pdaAddress(program, seed) {
+  return base58Encode(sha256Bytes(concat(PDA_PREFIX, accountIdBytes(program), seed)));
+}
+
 function derivedAddress(program, domain, id) {
   if (!(id instanceof Uint8Array) || id.length !== 32) throw new Error("name ID must be 32 bytes");
   const seed = sha256Bytes(concat(utf8.encode(domain), id));
-  return base58Encode(sha256Bytes(concat(PDA_PREFIX, accountIdBytes(program), seed)));
+  return pdaAddress(program, seed);
 }
 
 export function recordAddress(program, id) {
@@ -372,6 +484,31 @@ export function recordAddress(program, id) {
 
 export function pageAddress(program, id) {
   return derivedAddress(program, PAGE_SEED_DOMAIN, id);
+}
+
+export function subnameRecordAddress(program, parentSlotId, subId) {
+  if (!(parentSlotId instanceof Uint8Array) || parentSlotId.length !== 32) throw new Error("parent ID must be 32 bytes");
+  if (!(subId instanceof Uint8Array) || subId.length !== 32) throw new Error("subname ID must be 32 bytes");
+  const seed = sha256Bytes(concat(utf8.encode(SUBNAME_SEED_DOMAIN), parentSlotId, subId));
+  return pdaAddress(program, seed);
+}
+
+export function subnamePageAddress(program, parentSlotId, subId) {
+  if (!(parentSlotId instanceof Uint8Array) || parentSlotId.length !== 32) throw new Error("parent ID must be 32 bytes");
+  if (!(subId instanceof Uint8Array) || subId.length !== 32) throw new Error("subname ID must be 32 bytes");
+  const seed = sha256Bytes(concat(utf8.encode(SUBPAGE_SEED_DOMAIN), parentSlotId, subId));
+  return pdaAddress(program, seed);
+}
+
+export function siteDirHeaderAddress(program) {
+  return pdaAddress(program, sha256Bytes(utf8.encode(SITE_DIR_HEADER_DOMAIN)));
+}
+
+export function siteBucketAddress(program, bucket, page) {
+  const seed = sha256Bytes(
+    concat(utf8.encode(SITE_BUCKET_DOMAIN), Uint8Array.of(bucket & 0xff, page & 0xff, (page >>> 8) & 0xff)),
+  );
+  return pdaAddress(program, seed);
 }
 
 /** Seals plaintext with AES-256-GCM using `node:crypto` (12-byte nonce || ciphertext || 16-byte tag). */
@@ -422,6 +559,10 @@ class Reader {
   u8() {
     return this.take(1)[0];
   }
+  u16() {
+    const [a, b] = this.take(2);
+    return a | (b << 8);
+  }
   u32() {
     const [a, b, c, d] = this.take(4);
     return (a | (b << 8) | (c << 16) | (d << 24)) >>> 0;
@@ -430,6 +571,9 @@ class Reader {
     const low = this.u32();
     const high = this.u32();
     return high * 2 ** 32 + low;
+  }
+  u128() {
+    return Array.from(this.take(16)).reduceRight((value, byte) => (value << 8n) | BigInt(byte), 0n);
   }
   bool() {
     const value = this.u8();
@@ -447,11 +591,21 @@ class Reader {
   }
 }
 
+const writeU16 = (value) => Uint8Array.of(value & 0xff, (value >>> 8) & 0xff);
 const writeU32 = (value) => Uint8Array.of(value, value >>> 8, value >>> 16, value >>> 24);
 const writeU64 = (value) => {
   const big = BigInt(value);
   const out = new Uint8Array(8);
   for (let i = 0; i < 8; i += 1) out[i] = Number((big >> BigInt(i * 8)) & 0xffn);
+  return out;
+};
+const writeU128 = (value) => {
+  let big = BigInt(value);
+  const out = new Uint8Array(16);
+  for (let i = 0; i < 16; i += 1) {
+    out[i] = Number(big & 0xffn);
+    big >>= 8n;
+  }
   return out;
 };
 const writeByteVec = (bytes) => concat(writeU32(bytes.length), bytes);
@@ -466,12 +620,37 @@ function fixed32(bytes, what) {
 export function decodeNameRecord(bytes) {
   const reader = new Reader(bytes);
   const version = reader.u8();
-  return {
+  const base = {
     version,
     ownerTag: toHex(reader.take(32)),
     expires: reader.u64(),
     sealed: reader.byteVec(),
     claimed: version >= 6 ? reader.bool() : false,
+  };
+  if (version < 7) return base;
+  const v7 = {
+    ...base,
+    priceTier: reader.u8(),
+    generation: toHex(reader.take(32)),
+    subnameSale: reader.option(() => ({
+      price: reader.u128(),
+      payout: base58Encode(reader.take(32)),
+    })),
+  };
+  if (version < 8) return v7;
+  return {
+    ...v7,
+    nftTokenId: toHex(reader.take(32)),
+    nftShielded: reader.bool(),
+    listing: reader.option(() => ({
+      price: reader.u128(),
+      payTo: base58Encode(reader.take(32)),
+      expiresAt: reader.option(() => reader.u64()),
+      nonce: reader.u64(),
+      inMarket: reader.bool(),
+    })),
+    listingNonce: reader.u64(),
+    siteListed: reader.option(() => reader.u16()),
   };
 }
 
@@ -481,14 +660,137 @@ export function encodeNameRecord({
   expires = 0xffffffffffffffffn,
   sealed,
   claimed = false,
+  priceTier = PRICE_TIER_8_PLUS,
+  generation = new Uint8Array(32),
+  subnameSale = null,
+  nftTokenId = new Uint8Array(32),
+  nftShielded = false,
+  listing = null,
+  listingNonce = 0,
+  siteListed = null,
 }) {
-  const base = concat(
+  const parts = [
     Uint8Array.of(version),
     fixed32(ownerTag, "ownerTag"),
     writeU64(expires),
     writeByteVec(sealed),
+  ];
+  if (version >= 6) parts.push(Uint8Array.of(claimed ? 1 : 0));
+  if (version >= 7) {
+    parts.push(
+      Uint8Array.of(priceTier & 0xff),
+      fixed32(generation, "generation"),
+      writeOption(
+        subnameSale === null
+          ? null
+          : concat(writeU128(subnameSale.price), accountIdBytes(subnameSale.payout)),
+      ),
+    );
+  }
+  if (version >= 8) {
+    parts.push(
+      fixed32(nftTokenId, "nftTokenId"),
+      Uint8Array.of(nftShielded ? 1 : 0),
+      writeOption(
+        listing === null
+          ? null
+          : concat(
+              writeU128(listing.price),
+              accountIdBytes(listing.payTo),
+              writeOption(listing.expiresAt === null || listing.expiresAt === undefined ? null : writeU64(listing.expiresAt)),
+              writeU64(listing.nonce ?? 0),
+              Uint8Array.of(listing.inMarket ? 1 : 0),
+            ),
+      ),
+      writeU64(listingNonce),
+      writeOption(siteListed === null || siteListed === undefined ? null : writeU16(siteListed)),
+    );
+  }
+  return concat(...parts);
+}
+
+export function decodeSubnameRecord(bytes) {
+  const reader = new Reader(bytes);
+  const version = reader.u8();
+  const ownerTagHex = toHex(reader.take(32));
+  const kindTag = reader.u8();
+  let kind;
+  if (kindTag === 0) {
+    kind = { type: "permanent" };
+  } else if (kindTag === 1) {
+    kind = { type: "revocable", parentGeneration: toHex(reader.take(32)) };
+  } else {
+    throw new Error(`unknown subname kind: ${kindTag}`);
+  }
+  return { version, ownerTag: ownerTagHex, kind, sealed: reader.byteVec() };
+}
+
+export function encodeSubnameRecord({
+  version = 8,
+  ownerTag = new Uint8Array(32),
+  kind = { type: "permanent" },
+  sealed,
+}) {
+  const kindBytes =
+    kind.type === "revocable"
+      ? concat(
+          Uint8Array.of(1),
+          fixed32(
+            typeof kind.parentGeneration === "string" ? fromHex(kind.parentGeneration) : kind.parentGeneration,
+            "parentGeneration",
+          ),
+        )
+      : Uint8Array.of(0);
+  return concat(Uint8Array.of(version), fixed32(ownerTag, "ownerTag"), kindBytes, writeByteVec(sealed));
+}
+
+export function decodeSiteDirHeader(bytes) {
+  const reader = new Reader(bytes);
+  const version = reader.u8();
+  const activePage = Array.from({ length: SITE_BUCKETS }, () => reader.u16());
+  const totalListed = reader.u32();
+  return { version, activePage, totalListed };
+}
+
+export function encodeSiteDirHeader({ version = 8, activePage = new Array(SITE_BUCKETS).fill(0), totalListed = 0 }) {
+  return concat(
+    Uint8Array.of(version),
+    ...activePage.slice(0, SITE_BUCKETS).map((p) => writeU16(p)),
+    writeU32(totalListed),
   );
-  return version >= 6 ? concat(base, Uint8Array.of(claimed ? 1 : 0)) : base;
+}
+
+export function decodeSiteBucket(bytes) {
+  const reader = new Reader(bytes);
+  const version = reader.u8();
+  const count = reader.u32();
+  const entries = [];
+  for (let i = 0; i < count; i += 1) {
+    entries.push({
+      id: toHex(reader.take(32)),
+      name: reader.string(),
+      title: reader.string(),
+      updatedAt: reader.u64(),
+      nameExpires: reader.u64(),
+    });
+  }
+  return { version, entries };
+}
+
+export function encodeSiteBucket({ version = 8, entries = [] }) {
+  return concat(
+    Uint8Array.of(version),
+    writeU32(entries.length),
+    ...entries.map((entry) =>
+      concat(
+        fixed32(typeof entry.id === "string" ? fromHex(entry.id) : entry.id, "site entry id"),
+        writeString(entry.name),
+        writeString(entry.title ?? ""),
+        writeU64(entry.updatedAt ?? 0),
+        writeU64(entry.nameExpires ?? 0xffffffffffffffffn),
+      ),
+    ),
+  );
 }
 
 export function decodePage(bytes) {
@@ -639,7 +941,7 @@ function openAs(key, sealed, kind, decode) {
   }
 }
 
-async function readRecord(rpcUrl, program, id, now, fetchImpl, timeoutMs = 5000) {
+async function readRecordById(rpcUrl, program, id, now, fetchImpl, timeoutMs = 5000) {
   const addr = recordAddress(program, id);
   const bytes = await readActorState(rpcUrl, program, addr, fetchImpl, { timeoutMs });
   if (bytes.length === 0) return { addr, record: null };
@@ -648,7 +950,24 @@ async function readRecord(rpcUrl, program, id, now, fetchImpl, timeoutMs = 5000)
   return { addr, record };
 }
 
-/** Resolves an LNS name on LEZ 0.4 using pre-derived `{ id, key }` (bypasses Argon2id). */
+/** Reads a top-level record at v7/v8 `slotId` first, falling back to legacy v6 `baseId` if empty. */
+async function readTopLevelRecord(rpcUrl, program, baseId, slotId, now, fetchImpl, timeoutMs = 5000) {
+  const primary = await readRecordById(rpcUrl, program, slotId, now, fetchImpl, timeoutMs);
+  if (primary.record) return { ...primary, resolvedId: slotId };
+  const fallback = await readRecordById(rpcUrl, program, baseId, now, fetchImpl, timeoutMs);
+  if (fallback.record) return { ...fallback, resolvedId: baseId };
+  return { addr: primary.addr, record: null, resolvedId: slotId };
+}
+
+async function resolveParentSlotId(split, derived) {
+  if (derived?.parentSlotId instanceof Uint8Array && derived.parentSlotId.length === 32) {
+    return derived.parentSlotId;
+  }
+  const parent = await deriveName(split.parent);
+  return parent.slotId;
+}
+
+/** Resolves an LNS name (top-level or one-level subname) on LEZ 0.4 using pre-derived keys. */
 export async function resolveNameWithDerived(
   rpcUrl,
   program,
@@ -658,20 +977,62 @@ export async function resolveNameWithDerived(
 ) {
   const name = normalizeName(rawName);
   if (!isValidName(name)) throw new Error(`invalid LNS name: ${rawName}`);
+  const split = splitSubname(name);
   const { id, key } = derived;
-  const { addr, record } = await readRecord(rpcUrl, program, id, now, fetchImpl, timeoutMs);
-  if (!record) return null;
 
-  const expires = record.expires >= Number.MAX_SAFE_INTEGER ? null : record.expires;
+  let addr;
+  let version;
+  let expires;
+  let sealed;
+  let siteListed = null;
+  let generation = null;
+  let subnameKind = null;
+
+  if (split === null) {
+    const slotId =
+      derived.slotId instanceof Uint8Array && derived.slotId.length === 32
+        ? derived.slotId
+        : tieredId(id, priceTierForLen(name.length));
+    const found = await readTopLevelRecord(rpcUrl, program, id, slotId, now, fetchImpl, timeoutMs);
+    if (!found.record) return null;
+    addr = found.addr;
+    version = found.record.version;
+    expires = found.record.expires >= Number.MAX_SAFE_INTEGER ? null : found.record.expires;
+    sealed = found.record.sealed;
+    siteListed = found.record.siteListed ?? null;
+    generation = found.record.generation ?? null;
+  } else {
+    const parentSlotId = await resolveParentSlotId(split, derived);
+    addr = subnameRecordAddress(program, parentSlotId, id);
+    const bytes = await readActorState(rpcUrl, program, addr, fetchImpl, { timeoutMs });
+    if (bytes.length === 0) return null;
+    const sub = decodeSubnameRecord(bytes);
+    version = sub.version;
+    sealed = sub.sealed;
+    subnameKind = sub.kind.type;
+    if (sub.kind.type === "permanent") {
+      expires = null;
+    } else {
+      const parentFound = await readRecordById(rpcUrl, program, parentSlotId, now, fetchImpl, timeoutMs);
+      if (!parentFound.record || parentFound.record.generation !== sub.kind.parentGeneration) {
+        return null;
+      }
+      expires = parentFound.record.expires >= Number.MAX_SAFE_INTEGER ? null : parentFound.record.expires;
+    }
+  }
+
   const held = {
     name,
     recordAddress: addr,
-    version: record.version,
+    version,
     expires,
     lapsed: expires !== null && expires <= now,
+    ...(siteListed !== null ? { siteListed } : {}),
+    ...(generation !== null ? { generation } : {}),
+    ...(subnameKind !== null ? { subnameKind } : {}),
   };
 
-  const profile = openAs(key, record.sealed, "record", decodeProfile);
+  const profile = openAs(key, sealed, "record", decodeProfile);
   if (!profile || profile.name !== name) {
     return {
       ...held,
@@ -697,7 +1058,7 @@ export async function resolveNameWithDerived(
   };
 }
 
-/** Resolves an LNS name on LEZ 0.4 and extracts its CID pointer metadata. */
+/** Resolves an LNS name (top-level or one-level subname) on LEZ 0.4 and extracts its CID pointer metadata. */
 export async function resolveName(
   rpcUrl,
   program,
@@ -710,7 +1071,7 @@ export async function resolveName(
   return resolveNameWithDerived(rpcUrl, program, name, derived, { now, fetchImpl, timeoutMs });
 }
 
-/** Resolves an LNS name's on-chain sealed page (`SetPage`) using pre-derived `{ id, key }`. */
+/** Resolves an LNS name's (or subname's) on-chain sealed page (`SetPage` / `SetSubnamePage`) using pre-derived keys. */
 export async function resolveOnChainPageWithDerived(
   rpcUrl,
   program,
@@ -720,12 +1081,32 @@ export async function resolveOnChainPageWithDerived(
 ) {
   const name = normalizeName(rawName);
   if (!isValidName(name)) throw new Error(`invalid LNS name: ${rawName}`);
+  const split = splitSubname(name);
   const { id, key } = derived;
-  const { record } = await readRecord(rpcUrl, program, id, now, fetchImpl, timeoutMs);
-  if (!record) return null;
-  const bytes = await readActorState(rpcUrl, program, pageAddress(program, id), fetchImpl, { timeoutMs });
-  if (bytes.length === 0) return null;
-  return openAs(key, decodePage(bytes).sealed, "page", decodePageContent);
+
+  if (split === null) {
+    const slotId =
+      derived.slotId instanceof Uint8Array && derived.slotId.length === 32
+        ? derived.slotId
+        : tieredId(id, priceTierForLen(name.length));
+    const found = await readTopLevelRecord(rpcUrl, program, id, slotId, now, fetchImpl, timeoutMs);
+    if (!found.record) return null;
+    const bytes = await readActorState(rpcUrl, program, pageAddress(program, found.resolvedId), fetchImpl, { timeoutMs });
+    if (bytes.length === 0) return null;
+    return openAs(key, decodePage(bytes).sealed, "page", decodePageContent);
+  }
+
+  const parentSlotId = await resolveParentSlotId(split, derived);
+  const subBytes = await readActorState(rpcUrl, program, subnameRecordAddress(program, parentSlotId, id), fetchImpl, { timeoutMs });
+  if (subBytes.length === 0) return null;
+  const sub = decodeSubnameRecord(subBytes);
+  if (sub.kind.type === "revocable") {
+    const parentFound = await readRecordById(rpcUrl, program, parentSlotId, now, fetchImpl, timeoutMs);
+    if (!parentFound.record || parentFound.record.generation !== sub.kind.parentGeneration) return null;
+  }
+  const pageBytes = await readActorState(rpcUrl, program, subnamePageAddress(program, parentSlotId, id), fetchImpl, { timeoutMs });
+  if (pageBytes.length === 0) return null;
+  return openAs(key, decodePage(pageBytes).sealed, "page", decodePageContent);
 }
 
 /** Resolves an LNS name's on-chain sealed page (`SetPage`). */

@@ -15,6 +15,7 @@
     "serve": "node serve.mjs",
     "snapshot": "node snapshot.mjs",
     "publish": "node publish.mjs",
+    "sites-directory": "node sites-directory.mjs",
     "test": "node --test test/*.test.mjs"
   }
 }

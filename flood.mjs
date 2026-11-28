@@ -249,7 +249,14 @@ export class KnownNamesIndex {
       const idHex = typeof rec.id === "string" ? rec.id.trim().toLowerCase() : "";
       const keyHex = typeof rec.key === "string" ? rec.key.trim().toLowerCase() : "";
       if (!HEX64_RE.test(idHex) || !HEX64_RE.test(keyHex)) continue;
-      this._setMemory(name, { id: hexToBytes(idHex), key: hexToBytes(keyHex) });
+      const slotHex = typeof rec.slotId === "string" ? rec.slotId.trim().toLowerCase() : "";
+      const parentSlotHex = typeof rec.parentSlotId === "string" ? rec.parentSlotId.trim().toLowerCase() : "";
+      this._setMemory(name, {
+        id: hexToBytes(idHex),
+        key: hexToBytes(keyHex),
+        ...(HEX64_RE.test(slotHex) ? { slotId: hexToBytes(slotHex) } : {}),
+        ...(HEX64_RE.test(parentSlotHex) ? { parentSlotId: hexToBytes(parentSlotHex) } : {}),
+      });
     }
   }
 
@@ -265,6 +272,8 @@ export class KnownNamesIndex {
     this._map.set(name, {
       id: derived.id instanceof Uint8Array ? derived.id : new Uint8Array(derived.id),
       key: derived.key instanceof Uint8Array ? derived.key : new Uint8Array(derived.key),
+      ...(derived.slotId ? { slotId: derived.slotId instanceof Uint8Array ? derived.slotId : new Uint8Array(derived.slotId) } : {}),
+      ...(derived.parentSlotId ? { parentSlotId: derived.parentSlotId instanceof Uint8Array ? derived.parentSlotId : new Uint8Array(derived.parentSlotId) } : {}),
     });
   }
 
@@ -316,8 +325,13 @@ export class KnownNamesIndex {
     while (this._dirty && this.filePath) {
       this._dirty = false;
       const names = {};
-      for (const [name, { id, key }] of this._map.entries()) {
-        names[name] = { id: bytesToHex(id), key: bytesToHex(key) };
+      for (const [name, { id, key, slotId, parentSlotId }] of this._map.entries()) {
+        names[name] = {
+          id: bytesToHex(id),
+          key: bytesToHex(key),
+          ...(slotId ? { slotId: bytesToHex(slotId) } : {}),
+          ...(parentSlotId ? { parentSlotId: bytesToHex(parentSlotId) } : {}),
+        };
       }
       const payload = JSON.stringify({ version: 1, names }, null, 2) + "\n";
       let tmpPath = "";

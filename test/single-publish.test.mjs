@@ -152,6 +152,7 @@ async function createTestHarness(
     lns = undefined,
     storageUrl = FAKE_STORAGE_HOST, // deliberately bare (no /api/storage/v1) by default
     programId = DEFAULT_CONFIG.registry,
+    discover = undefined,
   } = {},
 ) {
   const realWorkDir = await realpath(workDir);
@@ -239,6 +240,7 @@ if (argv[0] === "profile" && argv[1]) {
   let cid = null;
   let avatarFile = null;
   const texts = {};
+  const cleared = [];
   for (let i = 2; i < argv.length; i += 1) {
     if (argv[i] === "--cid" && argv[i + 1]) {
       cid = argv[i + 1];
@@ -250,6 +252,9 @@ if (argv[0] === "profile" && argv[1]) {
       i += 1;
     } else if (argv[i] === "--avatar" && argv[i + 1]) {
       avatarFile = argv[i + 1];
+      i += 1;
+    } else if (argv[i] === "--clear" && argv[i + 1]) {
+      cleared.push(argv[i + 1]);
       i += 1;
     }
   }
@@ -265,6 +270,7 @@ if (argv[0] === "profile" && argv[1]) {
   }
   // Merge into existing profile texts so omitting --avatar preserves any existing avatar
   state[targetName] = Object.assign({}, state[targetName] || {}, texts);
+  for (const key of cleared) delete state[targetName][key];
   writeFileSync(chainFile, JSON.stringify(state, null, 2));
 }
 process.exit(0);
@@ -297,6 +303,7 @@ process.exit(0);
   };
   if (icon !== undefined) cfgObj.icon = icon;
   if (lns !== undefined) cfgObj.lns = lns;
+  if (discover !== undefined) cfgObj.discover = discover;
   await writeFile(configPath, JSON.stringify(cfgObj, null, 2) + "\n", "utf-8");
 
   // In-memory fake Logos Storage + LEZ 0.4 accounts
@@ -1588,6 +1595,85 @@ process.exit(0);
     assert.equal(h.uploads.length, uploadsAfterFirst);
     assert.equal(res2.steps.https.skipped, true);
     assert.equal(res2.steps.sign.skipped, true);
+  } finally {
+    await rm(workDir, { recursive: true, force: true });
+  }
+});
+
+test("lns publish discover option: lns.json discover=false, --no-discover / --discover flags, and preserving existing discover=off", async () => {
+  const workDir = await mkdtemp(join(tmpdir(), "lns-sp-discover-"));
+  try {
+    // 1. CLI flag parsing for --no-discover and --discover
+    assert.equal(parseSinglePublishArgs(["--no-discover"]).flags.discover, false);
+    assert.equal(parseSinglePublishArgs(["--discover"]).flags.discover, true);
+    assert.equal(parseSinglePublishArgs([]).flags.discover, undefined);
+
+    // 2. Non-boolean "discover" in lns.json is rejected
+    const h = await createTestHarness(workDir, { discover: false });
+    await writeSampleSite(h.siteDir);
+    const badCfgPath = join(workDir, "bad-lns.json");
+    await writeFile(badCfgPath, JSON.stringify({ name: "nameswallet", folder: "site", discover: "off" }));
+    await assert.rejects(() => loadConfig(badCfgPath), /"discover" must be a boolean/);
+
+    // 3. First publish with `"discover": false` sets `--set discover=off` and verifies on chain
+    const res1 = await singlePublish({
+      cwd: h.repoDir,
+      yes: true,
+      fetchImpl: h.fetchImpl,
+      captureOutput: true,
+      log: () => {},
+    });
+    assert.equal(res1.ok, true, res1.message);
+    const log1 = await h.readNamesLog();
+    assert.equal(log1.length, 1);
+    assert.ok(log1[0].argv.includes("discover=off"));
+    const onChain1 = await resolveName(FAKE_RPC_URL, DEFAULT_CONFIG.registry, "nameswallet", { fetchImpl: h.fetchImpl });
+    assert.equal(onChain1.texts.discover, "off");
+
+    // 4. Re-running with `"discover": false` is idempotent (0 new txs)
+    const res2 = await singlePublish({
+      cwd: h.repoDir,
+      yes: true,
+      fetchImpl: h.fetchImpl,
+      captureOutput: true,
+      log: () => {},
+    });
+    assert.equal(res2.ok, true, res2.message);
+    assert.equal(res2.steps.sign.skipped, true);
+    assert.equal((await h.readNamesLog()).length, 1);
+
+    // 5. Removing `"discover"` from lns.json preserves existing on-chain `discover=off` (0 new txs)
+    const cfgRaw = JSON.parse(await readFile(join(h.repoDir, "lns.json"), "utf-8"));
+    delete cfgRaw.discover;
+    await writeFile(join(h.repoDir, "lns.json"), JSON.stringify(cfgRaw, null, 2));
+    const res3 = await singlePublish({
+      cwd: h.repoDir,
+      yes: true,
+      fetchImpl: h.fetchImpl,
+      captureOutput: true,
+      log: () => {},
+    });
+    assert.equal(res3.ok, true, res3.message);
+    assert.equal(res3.steps.sign.skipped, true);
+    assert.equal((await h.readNamesLog()).length, 1);
+
+    // 6. Explicitly overriding with `discover: true` (`--discover`) clears discover=off
+    const res4 = await singlePublish({
+      cwd: h.repoDir,
+      yes: true,
+      overrides: { discover: true },
+      fetchImpl: h.fetchImpl,
+      captureOutput: true,
+      log: () => {},
+    });
+    assert.equal(res4.ok, true, res4.message);
+    const log4 = await h.readNamesLog();
+    assert.equal(log4.length, 2);
+    assert.ok(log4[1].argv.includes("--clear"));
+    assert.ok(log4[1].argv.includes("discover"));
+    assert.ok(!log4[1].argv.includes("--unlist-site"));
+    const onChain4 = await resolveName(FAKE_RPC_URL, DEFAULT_CONFIG.registry, "nameswallet", { fetchImpl: h.fetchImpl });
+    assert.equal(onChain4.texts.discover, undefined);
   } finally {
     await rm(workDir, { recursive: true, force: true });
   }

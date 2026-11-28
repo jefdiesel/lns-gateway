@@ -270,3 +270,22 @@ Because the domain is controlled by one setting (`GATEWAY_DOMAIN`), migrating la
 - **Headers.** `Content-Type: application/octet-stream`, `Content-Disposition: attachment`, `X-Content-Type-Options: nosniff`, `Content-Security-Policy: sandbox; default-src 'none'`, `Cache-Control: public, max-age=31536000, immutable` (content-addressed), `ETag` and `X-LNS-SHA256` (the pinned hash), `Access-Control-Allow-Origin: *`, `X-Robots-Tag: noindex, nofollow`. Nothing is ever rendered from this route.
 - **When part of the tree can't be fetched.** If Storage can't give a subfolder list right now, a CID that may be below it is a `502` (`no-store`, retry shortly), not a `404`.
 - **Cost.** Same as pages: `200`s are cached at the Cloudflare edge for a year, `404`s for 5 minutes, and the query string is ignored. No Worker runs.
+
+## 9. Subname sites and the sites directory (LNS 0.4 registry)
+
+- **Subnames.** `blog.alice` is served at `blog--alice.<GATEWAY_DOMAIN>` (one DNS label, so the existing
+  `*.<GATEWAY_DOMAIN>` wildcard record and certificate cover it; no DNS change). `--` is banned in names on
+  the 0.4 registry, so the form is unambiguous. Reserved labels are checked against the parent (`blog--alice`
+  works, `x--admin` does not); a blocklisted parent blocks all its subnames (451). A revocable subname is served
+  only while its parent is live (not past grace) and the parent's `generation` matches; a detached, lapsed,
+  `gateway=off`, missing or page-less subname gets the same byte-identical "There's no site here" page as a
+  missing top-level name. Links `lns://blog.alice/x` in pages are rewritten to `https://blog--alice.<domain>/x`
+  and cache purges use the same host.
+- **Sites directory.** `node sites-directory.mjs --out <dir> [--rpc <url>] [--registry <id>] [--domain <domain>]
+  [--blocklist <path>] [--abuse-url <url>]` reads the registry's `SiteDirHeader` and `SiteBucket` accounts,
+  checks every entry's Argon2id slot id (spoofs dropped), drops blocklisted, past-grace, `discover=off`,
+  `gateway=off` and site-less names, and writes one static zero-JavaScript `index.html` (atomic, and untouched
+  when nothing changed). Run it from cron on the gateway host against the loopback RPC (each run reads every
+  listed name, which would trip the public RPC's 50 requests / 10 s limit), and serve the file as a static page.
+  It costs nothing per visitor: no Worker, no RPC per request.
+- `discover=off` only affects the directory; the gateway still serves the site.
