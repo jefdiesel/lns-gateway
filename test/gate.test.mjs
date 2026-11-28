@@ -51,6 +51,7 @@ import {
 } from "../serve.mjs";
 import { loadConfig, singlePublish } from "../single-publish.mjs";
 import { StorageClient } from "../storage.mjs";
+import { NFT_PROGRAM, putGatedCollection } from "./gate-chain-fixture.mjs";
 
 const COLLECTION_ID = "aa".repeat(32);
 const TOKEN_ALICE = "11".repeat(32);
@@ -458,17 +459,10 @@ test("singlePublish runs a11y checks on gated plaintext BEFORE encryption and ad
       "utf-8",
     );
 
-    const holdersFile = join(repoDir, ".lns-gate-holders.json");
+    // The tickets live on the (fake) chain: lns publish reads them, no holder list is written.
     const aliceKeys = generateHolderKeyPair();
     const bobKeys = generateHolderKeyPair();
-    await writeFile(
-      holdersFile,
-      JSON.stringify([
-        { tokenId: TOKEN_ALICE, serial: 1, holderKey: aliceKeys.publicKey.toString("hex"), expires: 5_000_000 },
-        { tokenId: TOKEN_BOB, serial: 2, holderKey: bobKeys.publicKey.toString("hex"), expires: 2_000_000 },
-      ]),
-      "utf-8",
-    );
+    const houseKeys = generateHolderKeyPair();
 
     const cfgPath = join(repoDir, "lns.json");
     await writeFile(
@@ -484,7 +478,7 @@ test("singlePublish runs a11y checks on gated plaintext BEFORE encryption and ad
             paths: ["members/"],
             seedFile: ".lns-gate-seed",
             stateFile: ".lns-gate-state.json",
-            holdersFile: ".lns-gate-holders.json",
+            nftProgram: NFT_PROGRAM,
             maxEpochs: 64,
           },
         },
@@ -501,14 +495,28 @@ test("singlePublish runs a11y checks on gated plaintext BEFORE encryption and ad
       JSON.stringify({
         name: "alice",
         folder: "site",
-        gate: { collection: COLLECTION_ID, paths: ["members/"], seedFile: "site/seed.hex" },
+        gate: { collection: COLLECTION_ID, paths: ["members/"], seedFile: "site/seed.hex", nftProgram: NFT_PROGRAM },
       }),
       "utf-8",
     );
     await assert.rejects(() => loadConfig(badCfgPath), /must not be placed inside the published site folder/i);
 
+    // A hand-written holder list is refused: tickets come from chain only.
+    const fileCfgPath = join(repoDir, "file-lns.json");
+    await writeFile(
+      fileCfgPath,
+      JSON.stringify({ name: "alice", folder: "site", gate: { collection: COLLECTION_ID, paths: ["members/"], holdersFile: "h.json", nftProgram: NFT_PROGRAM } }),
+      "utf-8",
+    );
+    await assert.rejects(() => loadConfig(fileCfgPath), /holdersFile" is no longer read: lns publish reads the collection's tickets from chain/);
+
     const fake = createFakeStorageEnv();
     const chainAccounts = new Map();
+    const tickets = [
+      { tokenId: TOKEN_ALICE, holderKey: aliceKeys.publicKey, expires: 5_000_000 },
+      { tokenId: TOKEN_BOB, holderKey: bobKeys.publicKey, expires: 2_000_000 },
+    ];
+    putGatedCollection(chainAccounts, { collectionId: COLLECTION_ID, houseKey: houseKeys.publicKey, tickets });
     const fetchImpl = async (url, init = {}) => {
       if (String(url) === FAKE_RPC_URL) {
         const body = JSON.parse(init.body || "{}");
@@ -588,7 +596,7 @@ test("singlePublish runs a11y checks on gated plaintext BEFORE encryption and ad
     assert.equal(pub1.ok, true, pub1.message);
     assert.equal(pub1.steps.a11y.errors, 0);
     assert.equal(pub1.steps.gate.epoch, 1);
-    assert.equal(pub1.steps.gate.liveTickets, 2);
+    assert.equal(pub1.steps.gate.liveTickets, 3, "house ticket + alice + bob, read from chain");
     assert.equal(recordedHeadCommits.length, 1);
     assert.ok(recordedNamesArgs[0].includes("gate=nft"));
     assert.ok(recordedNamesArgs[0].includes(`gate.collection=${COLLECTION_ID}`));
@@ -609,9 +617,35 @@ test("singlePublish runs a11y checks on gated plaintext BEFORE encryption and ad
     });
     assert.equal(pub2.ok, true, pub2.message);
     assert.equal(pub2.steps.gate.epoch, 2, "epoch advanced when Bob expired");
-    assert.equal(pub2.steps.gate.liveTickets, 1);
+    assert.equal(pub2.steps.gate.liveTickets, 2);
     assert.equal(pub2.steps.gate.skippedExpiredTickets, 1);
     assert.equal(recordedHeadCommits.length, 2);
+
+    // 4. Alice resells on chain (her ticket now carries carol's holder key): the next publish
+    //    starts a new epoch, wraps it to carol's key, and alice's old key no longer opens the ring.
+    const carolKeys = generateHolderKeyPair();
+    tickets[0] = { ...tickets[0], holderKey: carolKeys.publicKey };
+    putGatedCollection(chainAccounts, { collectionId: COLLECTION_ID, houseKey: houseKeys.publicKey, tickets });
+    const pub3 = await singlePublish({
+      configPath: cfgPath,
+      cwd: repoDir,
+      lnsOnly: true,
+      yes: true,
+      strict: true,
+      fetchImpl,
+      runNames,
+      runLezNft,
+      now: () => 3_000_000,
+      log: () => {},
+    });
+    assert.equal(pub3.ok, true, pub3.message);
+    assert.equal(pub3.steps.gate.epoch, 3, "a resale on chain starts a new epoch");
+    const root3 = parseLinksList(pub3.steps.lnsUpload.rootText);
+    assert.equal(root3.ok, true);
+    const ring = fake.blobs.get(root3.byName[GATE_RING_FILENAME].cid).bytes;
+    assert.equal(openRingForTicket(ring, TOKEN_ALICE, carolKeys.privateKey).epoch, 3, "carol opens epoch 3");
+    assert.throws(() => openRingForTicket(ring, TOKEN_ALICE, aliceKeys.privateKey), "alice is cut off");
+    assert.equal(openRingForTicket(ring, TOKEN_BOB, bobKeys.privateKey), null, "expired bob has no ring entry");
   } finally {
     await rm(workDir, { recursive: true, force: true });
   }
@@ -935,7 +969,7 @@ test("lns publish refuses the plaintext https deploy on a gated site unless lns.
       https: { url: "https://alice.example", command: "./deploy.sh" },
     };
     const cfgPath = join(repoDir, "lns.json");
-    await writeFile(cfgPath, JSON.stringify({ ...base, gate: { collection: COLLECTION_ID, paths: ["members/"] } }), "utf-8");
+    await writeFile(cfgPath, JSON.stringify({ ...base, gate: { collection: COLLECTION_ID, paths: ["members/"], nftProgram: NFT_PROGRAM } }), "utf-8");
     const ran = [];
     const runCommand = async (cmd) => {
       ran.push(cmd);
@@ -952,7 +986,7 @@ test("lns publish refuses the plaintext https deploy on a gated site unless lns.
     assert.equal(cfg.gate.httpsExcludesGated, false);
     await writeFile(
       cfgPath,
-      JSON.stringify({ ...base, gate: { collection: COLLECTION_ID, paths: ["members/"], httpsExcludesGated: true } }),
+      JSON.stringify({ ...base, gate: { collection: COLLECTION_ID, paths: ["members/"], nftProgram: NFT_PROGRAM, httpsExcludesGated: true } }),
       "utf-8",
     );
     assert.equal((await loadConfig(cfgPath)).gate.httpsExcludesGated, true);
@@ -1035,5 +1069,155 @@ test("a real snapshot of a gated site keeps its public pages and never writes me
     assert.match(site.files.get("/index.html").toString("utf-8"), /Public Front Page/);
   } finally {
     await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("no HTTPS route ever yields members' plain text: gateway pages, folder lists, raw route, snapshots, and the https deploy (verified)", async () => {
+  const MARK = "SECRET-MARKER-7f3a";
+  const workDir = await mkdtemp(join(tmpdir(), "lns-gate-never-"));
+  try {
+    const repoDir = await realpath(workDir);
+    const siteDir = join(repoDir, "site");
+    await mkdir(join(siteDir, "members", "sub"), { recursive: true });
+    await writeFile(join(siteDir, "index.html"), cleanPage("Alice", "<h1>Public Front Page</h1>"), "utf-8");
+    await writeFile(join(siteDir, "members", "index.html"), cleanPage("Members", `<p>${MARK} index</p>`), "utf-8");
+    await writeFile(join(siteDir, "members", "essay.html"), cleanPage("Essay", `<p>${MARK} essay</p>`), "utf-8");
+    await writeFile(join(siteDir, "members", "sub", "deep.html"), cleanPage("Deep", `<p>${MARK} deep</p>`), "utf-8");
+    const plainNames = ["essay.html", "deep.html", "sub/"];
+    const leaksIn = (buf) => buf.includes(Buffer.from(MARK)) || plainNames.some((n) => buf.includes(Buffer.from(n)));
+
+    // Chain: one live ticket; storage: fake.
+    const aliceKeys = generateHolderKeyPair();
+    const houseKeys = generateHolderKeyPair();
+    const accounts = new Map();
+    putGatedCollection(accounts, {
+      collectionId: COLLECTION_ID,
+      houseKey: houseKeys.publicKey,
+      tickets: [{ tokenId: TOKEN_ALICE, holderKey: aliceKeys.publicKey, expires: null }],
+    });
+    const fake = createFakeStorageEnv();
+    const httpsServed = new Map(); // path -> bytes on the user's own https host
+    const fetchImpl = async (url, init = {}) => {
+      const u = String(url);
+      if (u === FAKE_RPC_URL) {
+        const body = JSON.parse(init.body || "{}");
+        const { account_id, program_account_id } = body.params[0];
+        const stateBytes = accounts.get(account_id);
+        const result = stateBytes ? { data: { actor_states: { [program_account_id]: Array.from(stateBytes) } } } : null;
+        return new Response(JSON.stringify({ jsonrpc: "2.0", id: body.id, result }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (u.startsWith("https://alice.example")) {
+        const path = decodeURIComponent(new URL(u).pathname);
+        const bytes = httpsServed.get(path);
+        return bytes ? new Response(bytes, { status: 200 }) : new Response("not found", { status: 404 });
+      }
+      return fake.fetchImpl(url, init);
+    };
+    const cfgPath = join(repoDir, "lns.json");
+    await writeFile(
+      cfgPath,
+      JSON.stringify({
+        name: "alice",
+        folder: "site",
+        storage: FAKE_STORAGE_HOST,
+        rpc: FAKE_RPC_URL,
+        https: { url: "https://alice.example", command: "./deploy.sh" },
+        gate: {
+          collection: COLLECTION_ID,
+          paths: ["members/"],
+          nftProgram: NFT_PROGRAM,
+          seedFile: "../seed.hex",
+          stateFile: ".gate-state.json",
+          httpsExcludesGated: true,
+        },
+      }),
+      "utf-8",
+    );
+    const runNames = async (_bin, args) => {
+      const texts = {};
+      for (let i = 2; i < args.length; i += 1) {
+        if (args[i] === "--cid") texts.cid = args[++i];
+        else if (args[i] === "--set") {
+          const kv = args[++i];
+          texts[kv.slice(0, kv.indexOf("="))] = kv.slice(kv.indexOf("=") + 1);
+        }
+      }
+      const { id, key } = await deriveName("alice");
+      accounts.set(
+        recordAddress(DEFAULT_CONFIG.registry, id),
+        encodeNameRecord({ version: 6, sealed: seal(key, encodeProfile({ name: "alice", texts }), "record") }),
+      );
+      return { code: 0, signal: null, stdout: "", stderr: "", error: null };
+    };
+    const runLezNft = async () => ({ code: 0, signal: null, stdout: "", stderr: "", error: null });
+
+    // 1. The https deploy is VERIFIED: a host that serves a members' file in plain text fails the publish.
+    let deployLeaks = true;
+    const runCommand = async () => {
+      httpsServed.clear();
+      httpsServed.set("/index.html", await readFile(join(siteDir, "index.html")));
+      if (deployLeaks) httpsServed.set("/members/essay.html", await readFile(join(siteDir, "members", "essay.html")));
+      return { code: 0 };
+    };
+    const opts = { configPath: cfgPath, cwd: repoDir, yes: true, fetchImpl, runNames, runLezNft, runCommand, log: () => {}, now: () => 1_000_000 };
+    const leaked = await singlePublish(opts);
+    assert.equal(leaked.ok, false);
+    assert.equal(leaked.failedStep, "https");
+    assert.match(leaked.message, /plain text: https:\/\/alice\.example\/members\/essay\.html/);
+    // 2. A deploy that leaves the gated folders out passes the probe of every members' URL.
+    deployLeaks = false;
+    const clean = await singlePublish(opts);
+    assert.notEqual(clean.failedStep, "https", clean.message);
+    assert.deepEqual(clean.steps.https.gateProbe.leaks, []);
+    assert.equal(clean.steps.https.gateProbe.checked, 4, "index.html, /members/, essay.html, sub/deep.html");
+
+    // 3. The HTTPS gateway: every plain path, folder URL, opaque file, the map and the ring.
+    const { id, key } = await deriveName("alice");
+    const derived = { id, key };
+    const gateway = createGatewayHandler({
+      configOverrides: { domain: "nameswallet.app", sequencer: FAKE_RPC_URL, storageApi: FAKE_STORAGE_API },
+      fetchImpl,
+      deriveFn: () => derived,
+    });
+    const host = "alice.nameswallet.app";
+    const rootText = clean.steps.lnsUpload.rootText;
+    const rootList = parseLinksList(rootText);
+    const membersList = parseLinksList(new TextDecoder().decode(fake.blobs.get(rootList.byName["members"].cid).bytes));
+    const paths = [
+      "/members", "/members/", "/members/index.html", "/members/essay.html", "/members/sub/", "/members/sub/deep.html",
+      "/lns-gate.ring", ...membersList.entries.map((e) => `/members/${e.name}`),
+    ];
+    for (const path of paths) {
+      const res = await invokeGateway(gateway, { host, path });
+      assert.equal(leaksIn(res.body), false, `gateway ${path}`);
+      assert.notEqual(res.body.subarray(0, 5).toString("latin1"), "LNSG1", `gateway ${path} served ciphertext`);
+    }
+    // 4. The raw route serves every blob of the tree, folder lists included: ciphertext and opaque names only.
+    const cids = [];
+    const walk = (list) => {
+      for (const e of list.entries) {
+        cids.push(e.cid);
+        const blob = fake.blobs.get(e.cid);
+        const sub = blob && parseLinksList(new TextDecoder().decode(blob.bytes));
+        if (sub && sub.ok) walk(sub);
+      }
+    };
+    walk(rootList);
+    assert.ok(cids.length >= 5);
+    for (const cid of cids) {
+      const res = await invokeGateway(gateway, { host, path: `/.lns/raw/${cid}` });
+      assert.equal(res.status, 200, cid);
+      assert.equal(leaksIn(res.body), false, `raw ${cid}`);
+    }
+    // 5. Static snapshots.
+    const { fetchAndVerifySite } = await import("../snapshot.mjs");
+    const storage = new StorageClient(FAKE_STORAGE_API, { fetchImpl: fake.fetchImpl });
+    const site = await fetchAndVerifySite("alice", { sequencer: FAKE_RPC_URL, registry: DEFAULT_CONFIG.registry, storage, fetchImpl });
+    for (const [p, bytes] of site.files) assert.equal(leaksIn(bytes), false, `snapshot ${p}`);
+  } finally {
+    await rm(workDir, { recursive: true, force: true });
   }
 });

@@ -29,12 +29,12 @@ import {
   deriveEpochKey,
   hexToBytes32,
   loadGateState,
-  loadHoldersFile,
   loadOrCreateGateSeed,
   normalizeGatePaths,
   saveGateState,
 } from "./gate.mjs";
 import { checkSiteAccessibility, formatA11yReport, offerAltFixes } from "./a11y-check.mjs";
+import { readGateHolders } from "./gate-chain.mjs";
 import {
   applyFaviconToSiteFolder,
   htmlHasScriptTag,
@@ -130,6 +130,55 @@ export function buildSetHeadCommitArgs({ collection, epoch, commit, nftProgram =
 function isPathInsideDir(parentAbs, childAbs) {
   const rel = relative(parentAbs, childAbs);
   return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
+}
+
+async function listFilesUnder(dirAbs, relPrefix, out) {
+  let entries;
+  try {
+    entries = await readdir(dirAbs, { withFileTypes: true });
+  } catch (err) {
+    if (err.code === "ENOENT") return out;
+    throw err;
+  }
+  for (const e of entries) {
+    const rel = `${relPrefix}${e.name}`;
+    if (e.isDirectory()) await listFilesUnder(join(dirAbs, e.name), `${rel}/`, out);
+    else if (e.isFile()) out.push(rel);
+  }
+  return out;
+}
+
+/**
+ * Fetches every members' file (and each gated folder URL) from the https host and reports any
+ * that answers with the file's plain text. Used after `https.command`, so a gated site's https
+ * copy is verified, not trusted. A 200 with other bytes (a notice page) is not a leak.
+ */
+export async function probeHttpsForGatedPlaintext(httpsUrl, folderAbs, gatePaths, { fetchImpl = fetch, timeoutMs = 10_000 } = {}) {
+  const base = String(httpsUrl || "").replace(/\/+$/, "");
+  const targets = [];
+  for (const prefix of gatePaths) {
+    const files = await listFilesUnder(join(folderAbs, ...prefix.split("/").filter(Boolean)), prefix, []);
+    for (const rel of files) {
+      const bytes = await readFile(join(folderAbs, ...rel.split("/")));
+      const urls = [`${base}/${rel.split("/").map(encodeURIComponent).join("/")}`];
+      if (/(^|\/)index\.html?$/i.test(rel)) urls.push(`${base}/${rel.replace(/index\.html?$/i, "")}`);
+      for (const url of urls) targets.push({ url, bytes });
+    }
+  }
+  const found = [];
+  for (const { url, bytes } of targets) {
+    let body;
+    try {
+      const res = await fetchImpl(url, { redirect: "follow", signal: AbortSignal.timeout(timeoutMs) });
+      if (!res.ok) continue;
+      body = Buffer.from(await res.arrayBuffer());
+    } catch {
+      continue; // unreachable is not a leak
+    }
+    const head = bytes.subarray(0, Math.min(bytes.length, 256));
+    if (body.equals(bytes) || (head.length >= 16 && body.includes(head))) found.push({ url });
+  }
+  return { checked: targets.length, found };
 }
 
 /**
@@ -310,21 +359,23 @@ export async function loadConfig(configPathOrDir, overrides = {}) {
     } catch (err) {
       throw new Error(`${configPath}: ${err.message}`);
     }
+    // The seed opens every members' page ever published, so by default it lives outside the
+    // repo (where it could be committed by accident): ~/.config/lns/gate/<collection>.seed.
     const seedFile =
       typeof parsed.gate.seedFile === "string" && parsed.gate.seedFile.trim()
         ? parsed.gate.seedFile.trim()
-        : ".lns-gate-seed";
+        : join(homedir(), ".config", "lns", "gate", `${collection}.seed`);
     const stateFile =
       typeof parsed.gate.stateFile === "string" && parsed.gate.stateFile.trim()
         ? parsed.gate.stateFile.trim()
         : ".lns-gate-state.json";
-    const holdersFile =
-      typeof parsed.gate.holdersFile === "string" && parsed.gate.holdersFile.trim()
-        ? parsed.gate.holdersFile.trim()
-        : ".lns-gate-holders.json";
+    if (parsed.gate.holdersFile !== undefined) {
+      throw new Error(
+        `${configPath}: "gate.holdersFile" is no longer read: lns publish reads the collection's tickets from chain (set "gate.nftProgram" and "rpc")`,
+      );
+    }
     const seedFileAbs = resolve(repoDir, seedFile);
     const stateFileAbs = resolve(repoDir, stateFile);
-    const holdersFileAbs = resolve(repoDir, holdersFile);
     if (isPathInsideDir(folderAbs, seedFileAbs)) {
       throw new Error(
         `${configPath}: "gate.seedFile" (${seedFile}) must not be placed inside the published site folder "${folder}"`,
@@ -343,6 +394,9 @@ export async function loadConfig(configPathOrDir, overrides = {}) {
       typeof parsed.gate.nftProgram === "string" && parsed.gate.nftProgram.trim()
         ? parsed.gate.nftProgram.trim()
         : null;
+    if (!nftProgram || !/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(nftProgram)) {
+      throw new Error(`${configPath}: "gate.nftProgram" must be the lez_nft program id (base58), to read tickets from chain`);
+    }
     const lezNft =
       typeof parsed.gate.lezNft === "string" && parsed.gate.lezNft.trim()
         ? parsed.gate.lezNft.trim()
@@ -358,8 +412,6 @@ export async function loadConfig(configPathOrDir, overrides = {}) {
       seedFileAbs,
       stateFile,
       stateFileAbs,
-      holdersFile,
-      holdersFileAbs,
       maxEpochs,
       nftProgram,
       lezNft,
@@ -1543,10 +1595,23 @@ export async function singlePublish({
     let setHeadCommitDisplayCommand = null;
     let setHeadCommitArgs = null;
     if (cfg.gate) {
+      // Live tickets come from chain (collection -> ticket index -> ticket). `gateHolders` is
+      // only an offline test fixture.
       const holders =
         gateHolders !== null
           ? gateHolders
-          : await loadHoldersFile(cfg.gate.holdersFileAbs);
+          : (
+              await readGateHolders({
+                rpcUrl: cfg.rpc,
+                nftProgram: cfg.gate.nftProgram,
+                collectionId: cfg.gate.collection,
+                fetchImpl,
+              })
+            ).holders;
+      log(
+        `  Gate: ${holders.length} ticket(s) of ${cfg.gate.collection.slice(0, 16)}... ` +
+          (gateHolders !== null ? "(test fixture)" : "read from chain"),
+      );
       const { seed } =
         gateSeed !== null
           ? { seed: hexToBytes32(gateSeed, "gateSeed") }
@@ -1831,6 +1896,33 @@ export async function singlePublish({
         };
       }
       log("  OK: https command succeeded.");
+
+      // `httpsExcludesGated` is checked, not trusted: every members' file must be unreachable
+      // as plain text on the https host after the deploy.
+      if (cfg.gate) {
+        const leaks = await probeHttpsForGatedPlaintext(cfg.https.url, cfg.folderAbs, cfg.gate.paths, { fetchImpl });
+        steps.https.gateProbe = { checked: leaks.checked, leaks: leaks.found.map((l) => l.url) };
+        if (leaks.found.length > 0) {
+          const message =
+            `https serves members' pages in plain text: ${leaks.found.map((l) => l.url).join(", ")}. ` +
+            `Take them down now (remove the gated folders from the https deploy), then re-run \`lns publish\`. ` +
+            `Stopped before on-chain signing.`;
+          log(`  ERROR: ${message}`);
+          return {
+            ok: false,
+            dryRun,
+            name: cfg.name,
+            failedStep: "https",
+            ahead: httpsOnly ? null : "lns",
+            rootCid,
+            rootSha256,
+            message,
+            finishCommand: "lns publish",
+            steps,
+          };
+        }
+        log(`  OK: none of the ${leaks.checked} members' URLs serve plain text on ${cfg.https.url}.`);
+      }
     }
   }
 

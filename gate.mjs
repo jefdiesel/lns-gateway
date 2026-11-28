@@ -990,16 +990,3 @@ export async function saveGateState(statePath, state) {
   await mkdir(dirname(statePath), { recursive: true });
   await writeFile(statePath, JSON.stringify(state, null, 2) + "\n", { encoding: "utf-8", mode: 0o600 });
 }
-
-export async function loadHoldersFile(holdersPath) {
-  try {
-    const raw = await readFile(holdersPath, "utf-8");
-    const parsed = JSON.parse(raw);
-    if (Array.isArray(parsed)) return parsed;
-    if (parsed && Array.isArray(parsed.holders)) return parsed.holders;
-    throw new Error(`${holdersPath}: expected JSON array or { holders: [...] }`);
-  } catch (err) {
-    if (err.code === "ENOENT") return [];
-    throw err;
-  }
-}
