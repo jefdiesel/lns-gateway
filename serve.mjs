@@ -1,0 +1,2138 @@
+#!/usr/bin/env node
+// Live HTTPS subdomain gateway origin server (`https://<name>.<GATEWAY_DOMAIN>`).
+// Zero npm dependencies, Node 24+ built-ins only.
+//
+// Enforces:
+// - Host -> bare LNS label validation (rejects apex, reserved labels, Punycode xn--*, multi-level)
+// - Hot-reloaded blocklist (451 Unavailable For Legal Reasons, by name before Argon2id and by SHA-256)
+// - Flood survival (known-names index bypassing Argon2id, bounded negative LRU, Argon2id semaphore + queue, token bucket)
+// - Default-on with owner `gateway=off` opt-out; `X-Robots-Tag: noindex, nofollow` unless `gateway.index=on`
+// - Cryptographic SHA-256 verification of every root, folder list, and file blob before sending a byte
+// - Full HTML/CSS/SVG sanitization (LNS static profile parity) and strict headers (CSP + sandbox, nosniff, no Set-Cookie ever)
+// - Size caps (`GATEWAY_MAX_INLINE` / `GATEWAY_MAX_DOWNLOAD`), cache headers, and tiny (< 1 KB) error/busy pages
+
+import { createHash, timingSafeEqual } from "node:crypto";
+import { realpathSync } from "node:fs";
+import { readFile } from "node:fs/promises";
+import http from "node:http";
+import { basename, extname, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+
+import { Blocklist } from "./blocklist.mjs";
+import {
+  assertSupportedNode,
+  configureDeriveCache,
+  deriveName,
+  encodePathSegment,
+  isValidName,
+  normalizeSitePath,
+  resolveNameWithDerived,
+  resolveOnChainPageWithDerived,
+  sha256Hex,
+} from "./derive.mjs";
+import { FloodBusyError, FloodGuard, LruCache, SingleFlight } from "./flood.mjs";
+import { loadGatewayConfig } from "./gateway-config.mjs";
+import {
+  isBinaryDownloadPath,
+  isLinksContentType,
+  isLinksListText,
+  MAX_ONCHAIN_LINKS_BYTES,
+  parseLinksList,
+  resolveLinksSync,
+  resolveLinksTree,
+} from "./links.mjs";
+import { purgeGatewayHost } from "./purge.mjs";
+import { parseGatewayHost } from "./reserved.mjs";
+import {
+  escapeHtml,
+  GATEWAY_HTTP_CSP,
+  REFUSED_ACTIVE_EXTENSIONS,
+  REFUSED_ACTIVE_MIMES,
+  sanitizeCss,
+  sanitizeHtml,
+  SANITIZER_REVISION,
+  sanitizeSvg,
+} from "./sanitize.mjs";
+import {
+  bareMimeType,
+  mimeForPath,
+  sniffContentType,
+  StorageClient,
+  tryParseManifest,
+} from "./storage.mjs";
+
+export const MAX_ONCHAIN_PAGE_BYTES = 80 * 1024;
+export const MAX_LINKS_OR_MANIFEST_BYTES = 2 * 1024 * 1024;
+export const PERMISSIONS_POLICY =
+  "accelerometer=(), camera=(), geolocation=(), gyroscope=(), magnetometer=(), microphone=(), payment=(), usb=()";
+export const ASSET_HTTP_CSP = "default-src 'none'; frame-ancestors 'none'; sandbox";
+export const SVG_HTTP_CSP =
+  "default-src 'none'; style-src 'unsafe-inline'; img-src 'none'; script-src 'none'; frame-ancestors 'none'; sandbox";
+
+export const CACHE_CONTROL_IMMUTABLE = "public, max-age=31536000, immutable";
+export const CACHE_CONTROL_SHORT = "public, max-age=60, s-maxage=120, stale-while-revalidate=300, stale-if-error=86400";
+export const CACHE_CONTROL_NOT_FOUND = "public, max-age=300, s-maxage=300";
+export const CACHE_CONTROL_BLOCKED = "public, max-age=300, s-maxage=3600";
+export const CACHE_CONTROL_NO_STORE = "no-store";
+
+const SHA256_RE = /^[0-9a-f]{64}$/i;
+// Lowercase hex only: every other spelling of the same asset would be a separate (uncached) CDN key.
+const IMM_PATH_RE = /^\/_imm\/([0-9a-f]{64})\/([^/]+)$/;
+const CTRL_RE = /[\x00-\x1f\x7f-\x9f]/;
+const MAX_IMM_ENTRIES_PER_SITE = 20_000;
+
+/**
+ * The only Content-Types the gateway ever sends for site files, chosen by file extension alone (never by a manifest
+ * entry, a Storage header or sniffing). HTML, CSS and SVG always go through the sanitizers. Anything else, including
+ * every XML/XHTML/PDF-ish type a browser might render or run, is sent as an `application/octet-stream` attachment.
+ */
+const SERVED_TYPES = Object.freeze({
+  ".html": "text/html; charset=utf-8",
+  ".htm": "text/html; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".svg": "image/svg+xml; charset=utf-8",
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".gif": "image/gif",
+  ".webp": "image/webp",
+  ".avif": "image/avif",
+  ".ico": "image/x-icon",
+  ".txt": "text/plain; charset=utf-8",
+  ".md": "text/plain; charset=utf-8",
+  ".json": "application/json; charset=utf-8",
+  // Scripts never run on gateway pages (script-src 'none'); serve their source as text so they are no script gadget.
+  ".js": "text/plain; charset=utf-8",
+  ".mjs": "text/plain; charset=utf-8",
+  ".woff": "font/woff",
+  ".woff2": "font/woff2",
+  ".ttf": "font/ttf",
+  ".otf": "font/otf",
+  ".mp3": "audio/mpeg",
+  ".ogg": "audio/ogg",
+  ".wav": "audio/wav",
+  ".mp4": "video/mp4",
+  ".webm": "video/webm",
+});
+
+// Only subresource asset types needed by sandboxed pages (CSS, images, fonts, media) get `ACAO: *`.
+const CORS_ASSET_EXTENSIONS = new Set([
+  ".css",
+  ".svg",
+  ".png",
+  ".jpg",
+  ".jpeg",
+  ".gif",
+  ".webp",
+  ".avif",
+  ".ico",
+  ".woff",
+  ".woff2",
+  ".ttf",
+  ".otf",
+  ".mp3",
+  ".ogg",
+  ".wav",
+  ".mp4",
+  ".webm",
+]);
+
+/** Content-Type, sanitizer kind, download flag, and CORS flag for a site path, from its extension only. */
+export function servedTypeForPath(sitePath) {
+  const ext = extname(String(sitePath || "")).toLowerCase();
+  const known = Object.prototype.hasOwnProperty.call(SERVED_TYPES, ext) ? SERVED_TYPES[ext] : null;
+  const contentType = known || "application/octet-stream";
+  let kind = "binary";
+  if (ext === ".html" || ext === ".htm") kind = "html";
+  else if (ext === ".css") kind = "css";
+  else if (ext === ".svg") kind = "svg";
+  const isScriptSource = ext === ".js" || ext === ".mjs";
+  return {
+    contentType,
+    kind,
+    download: !known || isScriptSource || isBinaryDownloadPath(sitePath),
+    allowCors: CORS_ASSET_EXTENSIONS.has(ext),
+  };
+}
+
+/** True when the raw request path (no query) is in canonical form: no `.`/`..`/empty segments, no %2F, exact encoding. */
+export function isCanonicalRequestPath(rawPath) {
+  const p = String(rawPath || "");
+  if (!p.startsWith("/")) return false;
+  const segs = p.split("/");
+  for (let k = 1; k < segs.length; k += 1) {
+    const seg = segs[k];
+    if (seg === "") {
+      if (k === segs.length - 1) continue; // trailing slash
+      return false;
+    }
+    let decoded;
+    try {
+      decoded = decodeURIComponent(seg);
+    } catch {
+      return false;
+    }
+    if (decoded === "." || decoded === ".." || decoded.includes("/")) return false;
+    if (encodePathSegment(decoded) !== seg) return false;
+  }
+  return true;
+}
+
+/**
+ * Bounded concurrency for Logos Storage downloads: at most `maxGlobal` at once and `maxPerSite` per site, with small
+ * wait queues. A request that cannot even queue gets a 503 instead of piling more work onto the Storage node.
+ *
+ * Fairness: one site may hold at most a quarter of the slots by default (2 of 8) and 1/16 of the queue (16 of 256),
+ * so a few hostile sites cannot occupy everything, and the queue drains round-robin: a freed slot goes to the
+ * waiting site that least recently started a download, never back to the head of one site's backlog.
+ */
+export class DownloadLimiter {
+  constructor({ maxGlobal = 8, maxPerSite = 2, queueGlobal = 256, queuePerSite = 16 } = {}) {
+    this.maxGlobal = maxGlobal;
+    this.maxPerSite = maxPerSite;
+    this.queueGlobal = queueGlobal;
+    this.queuePerSite = queuePerSite;
+    this.active = 0;
+    this.queued = 0;
+    this._activeBySite = new Map();
+    this._queues = new Map(); // site -> FIFO of waiting items
+    this._lastStart = new Map(); // site -> sequence number of its most recent start (only for busy sites)
+    this._seq = 0;
+  }
+
+  _canRun(site) {
+    return this.active < this.maxGlobal && (this._activeBySite.get(site) || 0) < this.maxPerSite;
+  }
+
+  _take(site) {
+    this.active += 1;
+    this._activeBySite.set(site, (this._activeBySite.get(site) || 0) + 1);
+    this._seq += 1;
+    this._lastStart.set(site, this._seq);
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      this.active -= 1;
+      const left = (this._activeBySite.get(site) || 1) - 1;
+      if (left <= 0) this._activeBySite.delete(site);
+      else this._activeBySite.set(site, left);
+      this._forgetIfIdle(site);
+      this._drain();
+    };
+  }
+
+  _forgetIfIdle(site) {
+    if (!this._activeBySite.has(site) && !this._queues.has(site)) this._lastStart.delete(site);
+  }
+
+  _drain() {
+    while (this.active < this.maxGlobal && this.queued > 0) {
+      // Pick the runnable waiting site that least recently started a download (ties: the one queued first).
+      let best = null;
+      let bestStart = Infinity;
+      for (const site of this._queues.keys()) {
+        if (!this._canRun(site)) continue;
+        const started = this._lastStart.get(site) ?? 0;
+        if (started < bestStart) {
+          best = site;
+          bestStart = started;
+        }
+      }
+      if (best === null) return;
+      const item = this._removeQueued(best, 0);
+      item.cleanup();
+      item.resolve(this._take(best));
+    }
+  }
+
+  _removeQueued(site, index) {
+    const q = this._queues.get(site);
+    const [item] = q.splice(index, 1);
+    if (q.length === 0) this._queues.delete(site);
+    this.queued -= 1;
+    return item;
+  }
+
+  /** Resolves to a `release()` function, or throws a 503 GatewayError when both the slots and the queue are full. */
+  acquire(site, signal = null) {
+    if (signal?.aborted) return Promise.reject(signal.reason);
+    if (this.queued === 0 && this._canRun(site)) return Promise.resolve(this._take(site));
+    const siteQueue = this._queues.get(site);
+    if (this.queued >= this.queueGlobal || (siteQueue ? siteQueue.length : 0) >= this.queuePerSite) {
+      // Something may be runnable right now even though others wait (e.g. their sites are at the per-site cap).
+      if (this._canRun(site)) return Promise.resolve(this._take(site));
+      return Promise.reject(
+        new GatewayError(503, "Gateway busy", "Too many files are being fetched right now. Please retry shortly.", {
+          code: "GATEWAY_STORAGE_BUSY",
+          cacheControl: CACHE_CONTROL_NO_STORE,
+          retryAfter: 2,
+        }),
+      );
+    }
+    const promise = new Promise((resolve, reject) => {
+      const item = { site, resolve, reject, cleanup: () => {} };
+      if (signal) {
+        const onAbort = () => {
+          const q = this._queues.get(site);
+          const idx = q ? q.indexOf(item) : -1;
+          if (idx !== -1) {
+            this._removeQueued(site, idx);
+            this._forgetIfIdle(site);
+          }
+          reject(signal.reason);
+        };
+        signal.addEventListener("abort", onAbort, { once: true });
+        item.cleanup = () => signal.removeEventListener("abort", onAbort);
+      }
+      if (siteQueue) siteQueue.push(item);
+      else this._queues.set(site, [item]);
+      this.queued += 1;
+    });
+    // Another site may be waiting only on the per-site cap; this one could still run at once.
+    this._drain();
+    return promise;
+  }
+}
+
+class ClientGoneError extends Error {
+  constructor() {
+    super("client disconnected");
+    this.name = "AbortError";
+    this.clientGone = true;
+  }
+}
+
+class GatewayError extends Error {
+  constructor(status, title, message, { code = "GATEWAY_ERROR", cacheControl = CACHE_CONTROL_NO_STORE, retryAfter = null } = {}) {
+    super(message);
+    this.status = status;
+    this.title = title;
+    this.code = code;
+    this.cacheControl = cacheControl;
+    this.retryAfter = retryAfter;
+  }
+}
+
+/**
+ * Byte-bounded (and optionally entry-bounded) LRU cache used for blobs, parsed folder lists, and sanitized renders.
+ */
+export class ByteBoundedLruCache {
+  constructor({ maxBytes = 64 * 1024 * 1024, maxEntries = Infinity, sizeOf = (v) => v?.bytes?.length ?? 0 } = {}) {
+    this.maxBytes = Math.max(0, Number(maxBytes) || 0);
+    this.maxEntries = maxEntries === Infinity ? Infinity : Math.max(1, Number(maxEntries) || 1);
+    this.sizeOf = typeof sizeOf === "function" ? sizeOf : () => 0;
+    this.totalBytes = 0;
+    this.hits = 0;
+    this.misses = 0;
+    this._map = new Map();
+  }
+
+  get size() {
+    return this._map.size;
+  }
+
+  get(key) {
+    const entry = this._map.get(key);
+    if (!entry) {
+      this.misses += 1;
+      return undefined;
+    }
+    this.hits += 1;
+    this._map.delete(key);
+    this._map.set(key, entry);
+    return entry.value;
+  }
+
+  set(key, value) {
+    if (this.maxBytes <= 0 || value === undefined || value === null) return;
+    const size = Math.max(0, Number(this.sizeOf(value)) || 0);
+    if (size > this.maxBytes) return;
+    const existing = this._map.get(key);
+    if (existing) {
+      this.totalBytes -= existing.size;
+      this._map.delete(key);
+    }
+    while ((this.totalBytes + size > this.maxBytes || this._map.size >= this.maxEntries) && this._map.size > 0) {
+      const oldestKey = this._map.keys().next().value;
+      const oldest = this._map.get(oldestKey);
+      this._map.delete(oldestKey);
+      this.totalBytes -= oldest.size;
+    }
+    this._map.set(key, { value, size });
+    this.totalBytes += size;
+  }
+
+  delete(key) {
+    const existing = this._map.get(key);
+    if (!existing) return false;
+    this.totalBytes -= existing.size;
+    return this._map.delete(key);
+  }
+
+  deleteByPrefix(prefix) {
+    for (const key of Array.from(this._map.keys())) {
+      if (typeof key === "string" && key.startsWith(prefix)) {
+        this.delete(key);
+      }
+    }
+  }
+
+  clear() {
+    this._map.clear();
+    this.totalBytes = 0;
+  }
+}
+
+function estimateFolderRecordBytes(rec) {
+  const raw = Number.isInteger(rec?.byteLength) && rec.byteLength > 0 ? rec.byteLength : 0;
+  const count = Array.isArray(rec?.list?.entries) ? rec.list.entries.length : 0;
+  // Account for both raw text size and parsed V8 entry/map overhead (~256 B per entry).
+  return Math.max(raw, count * 256, 256);
+}
+
+function isLoopbackHostHeader(hostHeader) {
+  const raw = Array.isArray(hostHeader) ? hostHeader[0] : hostHeader;
+  const s = String(raw ?? "").trim().toLowerCase();
+  if (!s) return false;
+  return /^(?:127\.0\.0\.1|localhost|\[::1\])(?::\d{1,5})?$/.test(s);
+}
+
+function isLoopbackRemoteAddress(addr) {
+  // Fail closed: no known peer address (no socket, or a socket that already went away) is not loopback.
+  if (!addr) return false;
+  const s = String(addr).trim().toLowerCase();
+  return s === "127.0.0.1" || s === "::1" || s === "::ffff:127.0.0.1";
+}
+
+function tokensEqual(a, b) {
+  const ha = createHash("sha256").update(String(a)).digest();
+  const hb = createHash("sha256").update(String(b)).digest();
+  return timingSafeEqual(ha, hb);
+}
+
+async function readRequestBodyCapped(req, maxBytes = 4096) {
+  if (typeof req.body === "string") {
+    const buf = Buffer.from(req.body, "utf-8");
+    if (buf.length > maxBytes) throw new Error("request body too large");
+    return buf;
+  }
+  if (Buffer.isBuffer(req.body) || req.body instanceof Uint8Array) {
+    if (req.body.length > maxBytes) throw new Error("request body too large");
+    return Buffer.from(req.body);
+  }
+  if (typeof req[Symbol.asyncIterator] === "function") {
+    const chunks = [];
+    let total = 0;
+    for await (const chunk of req) {
+      const b = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      total += b.length;
+      if (total > maxBytes) throw new Error("request body too large");
+      chunks.push(b);
+    }
+    return Buffer.concat(chunks);
+  }
+  return Buffer.alloc(0);
+}
+
+function escapeAttr(text) {
+  return String(text ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+function appendNameToAbuseUrl(abuseUrl, name) {
+  const base = String(abuseUrl || "").trim();
+  if (!base) return "";
+  if (!name) return base;
+  const sep = base.includes("?") ? "&" : "?";
+  return `${base}${sep}name=${encodeURIComponent(name)}`;
+}
+
+/**
+ * Builds a tiny (< 1 KB) HTML error, busy, or removed page with the configured abuse report link.
+ */
+export function buildStatusPage({ status, title, message, abuseUrl, name = "" }) {
+  const safeTitle = escapeHtml(title);
+  const safeMessage = escapeHtml(message);
+  const reportHref = appendNameToAbuseUrl(abuseUrl, name);
+  const reportPart = reportHref
+    ? `<p><a href="${escapeAttr(reportHref)}" rel="noopener noreferrer">Report abuse</a></p>`
+    : "";
+  return (
+    `<!doctype html><meta charset="utf-8"><title>${status} ${safeTitle}</title>` +
+    `<style>body{font:15px/1.4 sans-serif;max-width:480px;margin:48px auto;padding:0 16px}</style>` +
+    `<h1>${safeTitle}</h1><p>${safeMessage}</p>${reportPart}`
+  );
+}
+
+// The same bytes for every name: the page never shows or depends on the name asked for.
+export const NO_SITE_PAGE_HTML = `<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>No site here · LNS web</title>
+<style>
+:root{--bg:#fbfaf7;--surface:#fff;--ink:#1c2230;--muted:#5a6373;--line:#e2ded5;--soft:#f3f1ec;--accent:#1d5bbf;--code-bg:#eeebe4}
+@media (prefers-color-scheme:dark){:root{--bg:#13151a;--surface:#191c22;--ink:#e4e7ec;--muted:#9aa3b1;--line:#2b3039;--soft:#1b1f26;--accent:#84b2ff;--code-bg:#222731}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.6 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+main{max-width:640px;margin:0 auto;padding:56px 20px 64px}
+.code{font:600 13px/1 ui-monospace,"SF Mono",Menlo,Consolas,monospace;letter-spacing:.08em;color:var(--muted);text-transform:uppercase}
+h1{font-size:30px;line-height:1.25;margin:10px 0 12px}
+h2{font-size:19px;margin:36px 0 10px}
+p,li{color:var(--ink)}
+.lead{font-size:18px;color:var(--muted);margin:0 0 24px}
+.card{background:var(--surface);border:1px solid var(--line);border-radius:10px;padding:18px 20px;margin:18px 0}
+ul,ol{padding-left:22px;margin:8px 0}
+li{margin:6px 0}
+a{color:var(--accent);text-underline-offset:3px}
+a:focus-visible{outline:3px solid var(--accent);outline-offset:2px;border-radius:3px}
+code{font:14px ui-monospace,"SF Mono",Menlo,Consolas,monospace;background:var(--code-bg);padding:1px 5px;border-radius:4px}
+.btns{display:flex;flex-wrap:wrap;gap:10px;margin:20px 0 4px}
+.btn{display:inline-block;padding:10px 16px;border-radius:8px;border:1px solid var(--line);background:var(--soft);text-decoration:none;font-weight:600;min-height:44px}
+.btn.primary{background:var(--accent);border-color:var(--accent);color:var(--bg)}
+footer{margin-top:40px;color:var(--muted);font-size:14px;border-top:1px solid var(--line);padding-top:16px}
+</style></head>
+<body><main>
+<p class="code">404 · No site</p>
+<h1>There's no site here</h1>
+<p class="lead">Nothing is published at this address on LNS web.</p>
+
+<div class="card">
+<h2 style="margin-top:0">Looking for a page that's not here?</h2>
+<ul>
+<li>Check the address for a typo. Names are lower case.</li>
+<li>The site may not be published yet, or its owner may have taken it down or turned the HTTPS gateway off.</li>
+<li>If someone sent you this link, ask them for the right one.</li>
+</ul>
+</div>
+
+<h2>What is LNS web?</h2>
+<p>LNS names are names on the Logos network, like <code>alice</code>. A name's holder can publish a small website for it. You open it in the Names Browser as <code>lns://alice</code>, or in any web browser at <code>alice.lnsweb.online</code>. The files live in Logos Storage, and the name record on chain says which files belong to the site, so the Names Browser can check every file before showing it.</p>
+<div class="btns">
+<a class="btn primary" href="https://nameswallet.app/">Get a name</a>
+<a class="btn" href="https://web.lnsweb.online/">Read how LNS web works</a>
+<a class="btn" href="https://web.lnsweb.online/publishing/">Publish a site</a>
+</div>
+
+<h2>You hold this name and published a site?</h2>
+<ol>
+<li><strong>Give it a few minutes.</strong> This gateway remembers a "no site" answer for up to 5 minutes. Reload after that.</li>
+<li><strong>Check the publish finished.</strong> If any step of <code>lns publish</code> failed, its message says how to finish. Running it again is always safe: unchanged files are reused, not uploaded again.</li>
+<li><strong>Check the gateway isn't turned off.</strong> If your profile has <code>gateway=off</code>, this gateway shows this page on purpose. Remove that entry from your profile.</li>
+<li><strong>Open it in the Names Browser</strong> as <code>lns://&lt;name&gt;</code>. If it loads there but not here, the gateway hasn't caught up yet, or the gateway can't serve one of its files.</li>
+</ol>
+<p>Step by step: <a href="https://web.lnsweb.online/publishing/">Publishing (§9)</a> and <a href="https://web.lnsweb.online/gateway/">the HTTPS gateway (§8)</a>.</p>
+
+<footer>This page looks the same for every name, so it never tells anyone whether a name exists or what its holder chose. <a href="https://web.lnsweb.online/privacy/">Why</a>.</footer>
+</main></body></html>
+`;
+
+const NO_SITE_PAGE_BYTES = Buffer.from(NO_SITE_PAGE_HTML, "utf-8");
+
+// One identical reply for "not registered", "registered but no site" and "gateway=off", so the
+// gateway never reveals whether an LNS name exists or what its holder chose (Jef, 2026-11-27:
+// "if you go to lns://jef and there's no webpage then nothing should show"). Styled 404 that
+// explains LNS web and helps holders who just published (Jef, 2026-11-28).
+function sendNoSitePage(req, res) {
+  applySecurityHeaders(res, { allowIndex: false, csp: GATEWAY_HTTP_CSP, allowCors: false });
+  res.setHeader("Content-Type", "text/html; charset=utf-8");
+  res.setHeader("Cache-Control", CACHE_CONTROL_NOT_FOUND);
+  res.setHeader("Content-Length", String(NO_SITE_PAGE_BYTES.length));
+  res.statusCode = 404;
+  if (req.method === "HEAD") {
+    res.end();
+  } else {
+    res.end(NO_SITE_PAGE_BYTES);
+  }
+}
+
+function applySecurityHeaders(res, { allowIndex = false, csp = GATEWAY_HTTP_CSP, allowCors = false } = {}) {
+  res.setHeader("Content-Security-Policy", csp);
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  res.setHeader("Strict-Transport-Security", "max-age=31536000; includeSubDomains");
+  res.setHeader("Referrer-Policy", "no-referrer");
+  res.setHeader("X-Frame-Options", "DENY");
+  res.setHeader("Cross-Origin-Opener-Policy", "same-origin");
+  res.setHeader("Permissions-Policy", PERMISSIONS_POLICY);
+  if (!allowIndex) {
+    res.setHeader("X-Robots-Tag", "noindex, nofollow");
+  }
+  if (allowCors) {
+    res.setHeader("Access-Control-Allow-Origin", "*");
+  }
+}
+
+function sendStatusPage(req, res, { status, title, message, cacheControl, retryAfter = null, abuseUrl, name = "", allowHeader = null }) {
+  applySecurityHeaders(res, { allowIndex: false, csp: GATEWAY_HTTP_CSP, allowCors: false });
+  res.setHeader("Content-Type", "text/html; charset=utf-8");
+  res.setHeader("Cache-Control", cacheControl);
+  if (retryAfter !== null && retryAfter !== undefined) {
+    res.setHeader("Retry-After", String(retryAfter));
+  }
+  if (allowHeader) {
+    res.setHeader("Allow", allowHeader);
+  }
+  const body = Buffer.from(buildStatusPage({ status, title, message, abuseUrl, name }), "utf-8");
+  res.setHeader("Content-Length", String(body.length));
+  res.statusCode = status;
+  if (req.method === "HEAD") {
+    res.end();
+  } else {
+    res.end(body);
+  }
+}
+
+function isTimeoutError(err) {
+  if (!err) return false;
+  if (err.name === "TimeoutError" || err.name === "AbortError") return true;
+  return /timed?\s*out|aborted|timeout/i.test(String(err.message || ""));
+}
+
+function isSizeLimitError(err) {
+  return Boolean(err && /exceeds limit/i.test(String(err.message || "")));
+}
+
+function assertNotRefusedActiveAsset(sitePath, contentType) {
+  const ext = extname(String(sitePath || "")).toLowerCase();
+  const bare = bareMimeType(contentType);
+  if (REFUSED_ACTIVE_EXTENSIONS.has(ext) || REFUSED_ACTIVE_MIMES.has(bare)) {
+    throw new GatewayError(
+      415,
+      "Unsupported file type",
+      "Active XML and compressed SVG files are not served by this gateway.",
+      { code: "GATEWAY_REFUSED_TYPE", cacheControl: CACHE_CONTROL_NOT_FOUND },
+    );
+  }
+}
+
+function wrapPlainTextAsHtml(name, text) {
+  return (
+    `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>lns://${escapeHtml(name)}</title>` +
+    `<style>body{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;margin:0;padding:24px;background:#fff;color:#111}pre{white-space:pre-wrap;word-break:break-word}</style>` +
+    `</head><body><pre>${escapeHtml(text)}</pre></body></html>`
+  );
+}
+
+function safeDispositionFilename(sitePath) {
+  const base = basename(String(sitePath || "download"));
+  const clean = base.replace(/[^\x20-\x7e]|["\\;]/g, "_").trim();
+  return clean || "download";
+}
+
+function safeDecodeRequestPath(rawUrl) {
+  const raw = String(rawUrl || "/");
+  const withoutFrag = raw.split("#")[0];
+  const pathOnly = withoutFrag.split("?")[0] || "/";
+  let decoded;
+  try {
+    decoded = decodeURIComponent(pathOnly);
+  } catch {
+    return null;
+  }
+  if (CTRL_RE.test(decoded)) return null;
+  if (!decoded.startsWith("/")) decoded = `/${decoded}`;
+  return decoded;
+}
+
+function ifNoneMatchMatches(reqHeader, etag) {
+  if (!reqHeader || !etag) return false;
+  const raw = String(reqHeader).trim();
+  if (raw === "*") return true;
+  return raw
+    .split(",")
+    .map((part) => part.trim().replace(/^W\//, ""))
+    .includes(etag);
+}
+
+/**
+ * Creates the live subdomain gateway request handler (zero network when fake fetchImpl/storage are injected).
+ */
+export function createGatewayHandler({
+  env = process.env,
+  configOverrides = {},
+  fetchImpl = fetch,
+  storage = null,
+  deriveFn = null,
+  now = () => Date.now(),
+  blocklistRecheckMs = 1000,
+  blocklistEnoentGraceMs = 10_000,
+  blocklistLogError = undefined,
+  floodLogError = undefined,
+  adminToken = undefined,
+  nodeVersion = process.versions.node,
+  cryptoMod = undefined,
+} = {}) {
+  const config = loadGatewayConfig(env, configOverrides);
+
+  if (!deriveFn) {
+    if (cryptoMod === undefined) {
+      assertSupportedNode(nodeVersion);
+    } else {
+      assertSupportedNode(nodeVersion, cryptoMod);
+    }
+  }
+
+  configureDeriveCache({ maxEntries: config.deriveCacheMax });
+
+  const storageClient =
+    storage ||
+    new StorageClient(config.storageApi, {
+      fetchImpl,
+      timeoutMs: config.storageNetworkTimeoutMs,
+      localTimeoutMs: config.storageLocalTimeoutMs,
+      networkTimeoutMs: config.storageNetworkTimeoutMs,
+      localFirst: true,
+    });
+
+  const flood = new FloodGuard({
+    argon2Concurrency: config.argon2Concurrency,
+    argon2QueueMax: config.argon2QueueMax,
+    unknownRpcRate: config.unknownRpcRate,
+    unknownRpcBurst: config.unknownRpcBurst,
+    negativeCacheMax: config.negativeCacheMax,
+    negativeCacheTtlMs: config.negativeCacheTtlMs,
+    knownNamesPath: config.knownNamesPath,
+    now,
+    ...(floodLogError ? { logError: floodLogError } : {}),
+  });
+
+  const siteCache = new LruCache(4096);
+  const folderCache = new ByteBoundedLruCache({
+    maxBytes: config.folderCacheMaxBytes,
+    maxEntries: config.folderCacheMax,
+    sizeOf: estimateFolderRecordBytes,
+  });
+  const blobCache = new ByteBoundedLruCache({
+    maxBytes: config.blobCacheMaxBytes,
+    sizeOf: (entry) => Math.max(entry?.bytes?.length ?? 0, 256),
+  });
+  // Entry-capped, and every entry counts at least 256 bytes: Map/key overhead is real even for an empty render, and
+  // a site can expose any number of distinct paths to one empty file.
+  const renderCache = new ByteBoundedLruCache({
+    maxBytes: config.renderCacheMaxBytes,
+    maxEntries: config.renderCacheMaxEntries,
+    sizeOf: (buf) => Math.max(buf?.length ?? 0, 256),
+  });
+  const pendingPurges = new Set();
+
+  function deleteRenderCacheForSite(siteName) {
+    renderCache.deleteByPrefix(`html:${siteName}:`);
+    renderCache.deleteByPrefix(`css:${siteName}:`);
+    renderCache.deleteByPrefix(`svg:${siteName}:`);
+  }
+
+  /** Makes a cached site re-resolve on its next request, but keeps its `/_imm/` entries so they get the grace window. */
+  function expireSiteEntry(entry) {
+    if (!entry) return;
+    entry.fetchedAt = -Infinity;
+    // An on-chain page root has its own TTL; a CID root is re-checked against the fresh record anyway.
+    if (entry.rootState && entry.rootState.source === "chain") entry.rootState.fetchedAt = -Infinity;
+  }
+
+  /**
+   * Drops cached state for one site (or all sites with no name). `soft: true` (the publish / `POST /_admin/invalidate`
+   * path) only expires the cached record so old `/_imm/` assets keep their grace window; the default hard clear is
+   * for takedowns, which must forget everything at once.
+   */
+  function clearSiteCache(siteName = null, { soft = false } = {}) {
+    if (typeof siteName === "string" && siteName.trim()) {
+      const clean = siteName.trim().toLowerCase();
+      if (soft) expireSiteEntry(siteCache.peek(clean));
+      else siteCache.delete(clean);
+      flood.negativeCache.delete(clean);
+      deleteRenderCacheForSite(clean);
+      return;
+    }
+    if (soft) {
+      for (const entry of siteCache.values()) expireSiteEntry(entry);
+    } else {
+      siteCache.clear();
+    }
+    renderCache.clear();
+    // Names registered since they were looked up must not keep answering a cached 404.
+    flood.negativeCache.clear();
+  }
+
+  function trackPurge(promise) {
+    pendingPurges.add(promise);
+    promise.finally(() => pendingPurges.delete(promise));
+    return promise;
+  }
+
+  function handleBlocklistChange({ addedNames = [], addedHashes = [] } = {}) {
+    const blockedNameSet = new Set(addedNames);
+    const blockedHashSet = new Set(addedHashes);
+    if (blockedNameSet.size === 0 && blockedHashSet.size === 0) return;
+
+    const purgeMap = new Map();
+    const addPurgePath = (hostName, p) => {
+      let set = purgeMap.get(hostName);
+      if (!set) {
+        set = new Set();
+        purgeMap.set(hostName, set);
+      }
+      set.add(p);
+    };
+
+    for (const h of blockedHashSet) {
+      blobCache.delete(h);
+      folderCache.delete(h);
+    }
+    if (blockedHashSet.size > 0) {
+      renderCache.clear();
+    }
+
+    for (const siteEntry of siteCache.values()) {
+      const sName = siteEntry.name;
+      const rootSha = siteEntry.rootState?.rootSha256 || "";
+      const siteBlocked = blockedNameSet.has(sName) || (rootSha && blockedHashSet.has(rootSha));
+      if (siteBlocked) {
+        addPurgePath(sName, "/");
+        if (siteEntry.immEntries) {
+          for (const [sha, info] of siteEntry.immEntries.entries()) {
+            addPurgePath(sName, `/_imm/${sha}/${encodePathSegment(basename(info.sitePath))}`);
+            if (info.sitePath) addPurgePath(sName, info.sitePath);
+          }
+        }
+        clearSiteCache(sName);
+        continue;
+      }
+      if (blockedHashSet.size > 0 && siteEntry.immEntries) {
+        for (const [sha, info] of siteEntry.immEntries.entries()) {
+          const hitFolder =
+            Array.isArray(info.folderSha256s) && info.folderSha256s.some((fs) => blockedHashSet.has(fs));
+          if (blockedHashSet.has(sha) || hitFolder) {
+            addPurgePath(sName, `/_imm/${sha}/${encodePathSegment(basename(info.sitePath))}`);
+            if (info.sitePath) addPurgePath(sName, info.sitePath);
+          }
+        }
+      }
+    }
+
+    for (const sName of blockedNameSet) {
+      addPurgePath(sName, "/");
+      clearSiteCache(sName);
+    }
+
+    if (config.cfZoneId && config.cfTokenFile && purgeMap.size > 0) {
+      for (const [sName, pathSet] of purgeMap.entries()) {
+        const p = purgeGatewayHost(sName, {
+          paths: Array.from(pathSet),
+          zoneId: config.cfZoneId,
+          tokenFile: config.cfTokenFile,
+          domain: config.domain,
+          originUrl: "",
+          adminTokenFile: "",
+          fetchImpl,
+        })
+          .then((res) => {
+            if (!res.ok && !res.skipped) {
+              console.error(`blocklist Cloudflare purge failed for ${sName}: ${res.error}`);
+            }
+            return res;
+          })
+          .catch((err) => {
+            console.error(`blocklist Cloudflare purge error for ${sName}: ${err?.message || err}`);
+          });
+        trackPurge(p);
+      }
+    }
+  }
+
+  const blocklist = new Blocklist(config.blocklistPath, {
+    recheckIntervalMs: blocklistRecheckMs,
+    enoentGraceMs: blocklistEnoentGraceMs,
+    now,
+    ...(blocklistLogError ? { logError: blocklistLogError } : {}),
+    onChange: handleBlocklistChange,
+  });
+
+  let loadedAdminToken = typeof adminToken === "string" ? adminToken.trim() : "";
+  async function loadAdminToken() {
+    if (typeof adminToken === "string") {
+      loadedAdminToken = adminToken.trim();
+      return;
+    }
+    if (!config.adminTokenFile) {
+      loadedAdminToken = "";
+      return;
+    }
+    try {
+      loadedAdminToken = (await readFile(config.adminTokenFile, "utf-8")).trim();
+    } catch (err) {
+      console.error(
+        `Could not read GATEWAY_ADMIN_TOKEN_FILE (${config.adminTokenFile}): ${err?.code || err?.message || err}`,
+      );
+      loadedAdminToken = "";
+    }
+  }
+
+  const rootSingleFlight = new SingleFlight();
+  const limiter = new DownloadLimiter({
+    maxGlobal: config.storageConcurrency,
+    maxPerSite: config.storageConcurrencyPerSite,
+    queueGlobal: config.storageQueueMax,
+    queuePerSite: config.storageQueuePerSite,
+  });
+  // CIDs whose Storage fetch timed out recently get an immediate 504 instead of another 10 s wait on the node.
+  const storageCooldown = new LruCache(10_000);
+  // One shared download per (cid, sha256, cap); it is aborted once every request waiting on it has gone away.
+  const inflightBlobs = new Map();
+
+  let initPromise = null;
+  function ensureInitialized() {
+    if (!initPromise) {
+      initPromise = Promise.all([flood.init(), blocklist.reload(), loadAdminToken()]);
+    }
+    return initPromise;
+  }
+
+  const effectiveDeriveFn =
+    deriveFn ||
+    ((name) => deriveName(name, { bypassCache: false }));
+
+  function tooLargeError(maxBytes) {
+    return new GatewayError(
+      413,
+      "File too large",
+      `This file exceeds the gateway size limit (${maxBytes} bytes). Open it in LNS Browser instead.`,
+      { cacheControl: CACHE_CONTROL_NOT_FOUND },
+    );
+  }
+
+  /** Waits for a shared download, leaving early (without failing other waiters) if this request's signal aborts. */
+  function waitForShared(entry, signal) {
+    entry.waiters += 1;
+    return new Promise((resolve, reject) => {
+      let done = false;
+      const leave = () => {
+        entry.waiters -= 1;
+        if (entry.waiters <= 0 && !entry.settled) entry.controller.abort(new ClientGoneError());
+      };
+      const onAbort = () => {
+        if (done) return;
+        done = true;
+        leave();
+        reject(signal.reason ?? new ClientGoneError());
+      };
+      if (signal) {
+        if (signal.aborted) {
+          onAbort();
+          return;
+        }
+        signal.addEventListener("abort", onAbort, { once: true });
+      }
+      entry.promise.then(
+        (value) => {
+          if (done) return;
+          done = true;
+          signal?.removeEventListener("abort", onAbort);
+          entry.waiters -= 1;
+          resolve(value);
+        },
+        (err) => {
+          if (done) return;
+          done = true;
+          signal?.removeEventListener("abort", onAbort);
+          entry.waiters -= 1;
+          reject(err);
+        },
+      );
+    });
+  }
+
+  async function downloadVerified(cid, expSha, { maxBytes, expectedSize, signal }) {
+    let blob;
+    try {
+      blob = await storageClient.download(cid, {
+        expectedSha256: expSha,
+        expectedSize,
+        maxBytes,
+        localFirst: true,
+        signal,
+      });
+    } catch (err) {
+      if (signal.aborted) throw signal.reason ?? err;
+      if (isSizeLimitError(err)) throw tooLargeError(maxBytes);
+      if (isTimeoutError(err)) {
+        if (config.storageCooldownMs > 0) storageCooldown.set(cid, true, config.storageCooldownMs, now());
+        throw new GatewayError(
+          504,
+          "Gateway timeout",
+          "Logos Storage timed out fetching this content. Please retry shortly or open it in LNS Browser.",
+          { cacheControl: CACHE_CONTROL_NO_STORE },
+        );
+      }
+      throw new GatewayError(
+        502,
+        "Content verification failed",
+        "Could not fetch or verify content against its pinned SHA-256 hash.",
+        { cacheControl: CACHE_CONTROL_NO_STORE },
+      );
+    }
+
+    if (!blob || !blob.verified || blob.sha256 !== expSha) {
+      throw new GatewayError(502, "Integrity check failed", "Content SHA-256 did not match its pinned hash.");
+    }
+    if (blob.bytes.length > maxBytes) throw tooLargeError(maxBytes);
+    blobCache.set(expSha, blob);
+    return blob;
+  }
+
+  async function fetchVerifiedBlob(cid, expectedSha256, { maxBytes, expectedSize = null, site = "", signal = null }) {
+    const expSha = typeof expectedSha256 === "string" ? expectedSha256.trim().toLowerCase() : "";
+    if (!SHA256_RE.test(expSha)) {
+      throw new GatewayError(502, "Unverified content", "Content entry is missing a valid pinned SHA-256 hash.");
+    }
+
+    const blocked = blocklist.isHashBlocked(expSha);
+    if (blocked.blocked) {
+      throw new GatewayError(451, "Site removed", "This content has been removed from this gateway.", {
+        code: "GATEWAY_BLOCKED",
+        cacheControl: CACHE_CONTROL_BLOCKED,
+      });
+    }
+
+    const cached = blobCache.get(expSha);
+    if (cached) {
+      if (cached.bytes.length > maxBytes) throw tooLargeError(maxBytes);
+      if (expectedSize !== null && cached.bytes.length !== expectedSize) {
+        throw new GatewayError(502, "Integrity mismatch", "Cached content size did not match pinned size.");
+      }
+      return cached;
+    }
+
+    if (!storageClient || !storageClient.configured) {
+      throw new GatewayError(502, "Storage unavailable", "Logos Storage is not configured on this gateway.");
+    }
+
+    if (config.storageCooldownMs > 0 && storageCooldown.get(cid, now())) {
+      throw new GatewayError(
+        504,
+        "Gateway timeout",
+        "Logos Storage recently timed out fetching this content. Please retry shortly or open it in LNS Browser.",
+        { cacheControl: CACHE_CONTROL_NO_STORE, retryAfter: Math.max(1, Math.ceil(config.storageCooldownMs / 1000)) },
+      );
+    }
+
+    const key = `${cid}:${expSha}:${maxBytes}`;
+    let entry = inflightBlobs.get(key);
+    if (!entry) {
+      const controller = new AbortController();
+      const created = { controller, waiters: 0, settled: false, promise: null };
+      created.promise = (async () => {
+        const release = await limiter.acquire(site, controller.signal);
+        try {
+          // No expectedSize here: the download is shared by every site that pins this CID + SHA-256, so one
+          // site's (possibly bogus) manifest size must not fail it for the others. Each caller checks its own below.
+          return await downloadVerified(cid, expSha, { maxBytes, expectedSize: null, signal: controller.signal });
+        } finally {
+          release();
+        }
+      })();
+      created.promise
+        .catch(() => {})
+        .finally(() => {
+          created.settled = true;
+          if (inflightBlobs.get(key) === created) inflightBlobs.delete(key);
+        });
+      inflightBlobs.set(key, created);
+      entry = created;
+    }
+    const blob = await waitForShared(entry, signal);
+    if (expectedSize !== null && blob.bytes.length !== expectedSize) {
+      throw new GatewayError(502, "Integrity mismatch", "Content size did not match pinned size.");
+    }
+    return blob;
+  }
+
+  function registerImmEntry(siteEntry, sha256, info) {
+    if (!sha256 || !SHA256_RE.test(sha256)) return;
+    const key = sha256.toLowerCase();
+    if (!siteEntry.immEntries) siteEntry.immEntries = new Map();
+    if (!siteEntry.immEntries.has(key) && siteEntry.immEntries.size >= MAX_IMM_ENTRIES_PER_SITE) {
+      const oldest = siteEntry.immEntries.keys().next().value;
+      siteEntry.immEntries.delete(oldest);
+    }
+    siteEntry.immEntries.set(key, {
+      ...info,
+      sha256: key,
+      expiresAt: Infinity,
+    });
+  }
+
+  function registerFolderImmEntries(siteEntry, dirPath, entries, folderSha256s = []) {
+    if (!Array.isArray(entries)) return;
+    const prefix = !dirPath || dirPath === "/" ? "" : dirPath.replace(/\/+$/, "");
+    const folderChain = Array.isArray(folderSha256s) ? folderSha256s.slice() : [];
+    for (const entry of entries) {
+      if (!entry || entry.kind !== "file" || !entry.sha256 || !SHA256_RE.test(entry.sha256)) continue;
+      const sitePath = `${prefix}/${entry.name}`;
+      registerImmEntry(siteEntry, entry.sha256, {
+        cid: entry.cid,
+        sitePath,
+        folderSha256s: folderChain,
+      });
+    }
+  }
+
+  function rotateImmEntriesForNewRoot(siteEntry, nowMs) {
+    if (!siteEntry.immEntries) {
+      siteEntry.immEntries = new Map();
+      return;
+    }
+    const graceUntil = nowMs + config.graceWindowMs;
+    for (const [k, v] of siteEntry.immEntries.entries()) {
+      if (v.expiresAt === Infinity) {
+        v.expiresAt = graceUntil;
+      } else if (nowMs >= v.expiresAt) {
+        siteEntry.immEntries.delete(k);
+      }
+    }
+  }
+
+  async function resolveSiteEntry(name) {
+    const nowMs = now();
+    const cached = siteCache.get(name, nowMs);
+    if (cached && nowMs - cached.fetchedAt < config.nameCacheTtlMs) {
+      return cached;
+    }
+
+    try {
+      const resolved = await flood.resolveName(name, {
+        deriveFn: effectiveDeriveFn,
+        lookupOnChainFn: (derived) =>
+          resolveNameWithDerived(config.sequencer, config.registry, name, derived, {
+            now: now(),
+            fetchImpl,
+            timeoutMs: config.rpcTimeoutMs,
+          }),
+      });
+
+      if (!resolved.found || !resolved.record) {
+        siteCache.delete(name);
+        return null;
+      }
+
+      const prev = cached || null;
+      const entry = {
+        name,
+        record: resolved.record,
+        derived: resolved.derived,
+        fetchedAt: now(),
+        rootState: prev ? prev.rootState : null,
+        immEntries: prev && prev.immEntries ? prev.immEntries : new Map(),
+      };
+      siteCache.set(name, entry);
+      return entry;
+    } catch (err) {
+      if (err instanceof FloodBusyError) {
+        throw err;
+      }
+      // Stale-if-error when LEZ is temporarily unavailable
+      if (cached && nowMs - cached.fetchedAt < config.nameCacheStaleMs) {
+        return cached;
+      }
+      if (isTimeoutError(err)) {
+        throw new GatewayError(504, "Chain timeout", "LNS sequencer timed out resolving this name.");
+      }
+      throw new GatewayError(502, "Chain lookup failed", "Could not resolve this LNS name right now.");
+    }
+  }
+
+  async function loadSiteRoot(siteEntry, signal = null) {
+    const { name, record, derived } = siteEntry;
+
+    if (record.cid) {
+      if (!record.cidSha256 || !SHA256_RE.test(record.cidSha256)) {
+        throw new GatewayError(
+          502,
+          "Unverified site root",
+          "This LNS site does not pin a valid cid.sha256 hash on chain.",
+        );
+      }
+      const rootSha = record.cidSha256.toLowerCase();
+      const blocked = blocklist.isHashBlocked(rootSha);
+      if (blocked.blocked) {
+        throw new GatewayError(451, "Site removed", "This site has been removed from this gateway.", {
+          code: "GATEWAY_BLOCKED",
+          cacheControl: CACHE_CONTROL_BLOCKED,
+        });
+      }
+
+      if (siteEntry.rootState && siteEntry.rootState.rootSha256 === rootSha && siteEntry.rootState.rootCid === record.cid) {
+        return siteEntry.rootState;
+      }
+
+      // The root download runs outside the single-flight, with this request's signal: fetchVerifiedBlob already
+      // shares one download between concurrent requests and aborts it only when every waiting request has gone
+      // (deadline or disconnect). Inside the single-flight there is no await, so one visitor leaving cannot fail
+      // the others.
+      const isStructured = record.cidType === "links" || record.cidType === "manifest";
+      const rootMaxBytes = isStructured
+        ? Math.min(config.maxInlineBytes, MAX_LINKS_OR_MANIFEST_BYTES)
+        : config.maxInlineBytes;
+      const rootBlob = await fetchVerifiedBlob(record.cid, rootSha, { maxBytes: rootMaxBytes, site: name, signal });
+
+      return rootSingleFlight.run(`cid:${name}:${record.cid}:${rootSha}`, async () => {
+        if (siteEntry.rootState && siteEntry.rootState.rootSha256 === rootSha && siteEntry.rootState.rootCid === record.cid) {
+          return siteEntry.rootState;
+        }
+        const rootText = new TextDecoder("utf-8", { fatal: false }).decode(rootBlob.bytes);
+
+        rotateImmEntriesForNewRoot(siteEntry, now());
+
+        let state;
+        if (record.cidType === "links" || isLinksListText(rootText)) {
+          const parsed = parseLinksList(rootText);
+          if (!parsed.ok) {
+            throw new GatewayError(502, "Invalid site list", "Root lns-links/1 list is malformed.");
+          }
+          state = {
+            kind: "links",
+            source: "cid",
+            rootCid: record.cid,
+            rootSha256: rootSha,
+            rootList: parsed,
+          };
+          registerFolderImmEntries(siteEntry, "/", parsed.entries);
+        } else {
+          const manifest = tryParseManifest(rootBlob.bytes);
+          if (manifest) {
+            state = {
+              kind: "manifest",
+              source: "cid",
+              rootCid: record.cid,
+              rootSha256: rootSha,
+              manifest,
+              cidToPath: new Map(),
+            };
+            for (const [sitePath, entry] of Object.entries(manifest.files)) {
+              if (!state.cidToPath.has(entry.cid)) {
+                state.cidToPath.set(entry.cid, sitePath);
+              }
+              if (entry.sha256) {
+                registerImmEntry(siteEntry, entry.sha256, {
+                  cid: entry.cid,
+                  sitePath,
+                  size: entry.size,
+                });
+              }
+            }
+          } else {
+            if (record.cidType === "manifest") {
+              throw new GatewayError(502, "Invalid site manifest", "Root CID is not a valid lns-site-manifest.");
+            }
+            const sniffed = sniffContentType(rootBlob.bytes, rootBlob.contentType);
+            assertNotRefusedActiveAsset("/index.html", sniffed);
+            const bare = bareMimeType(sniffed);
+            if (bare !== "text/html" && bare !== "text/plain") {
+              throw new GatewayError(415, "Unsupported root type", "Single-file CID root must be HTML or plain text.", {
+                cacheControl: CACHE_CONTROL_NOT_FOUND,
+              });
+            }
+            state = {
+              kind: "single",
+              source: "cid",
+              rootCid: record.cid,
+              rootSha256: rootSha,
+              bytes: rootBlob.bytes,
+              contentType: sniffed,
+            };
+          }
+        }
+
+        siteEntry.rootState = state;
+        return state;
+      });
+    }
+
+    // Fallback: on-chain SetPage
+    if (
+      siteEntry.rootState &&
+      siteEntry.rootState.source === "chain" &&
+      now() - (siteEntry.rootState.fetchedAt || 0) < config.nameCacheTtlMs
+    ) {
+      if (blocklist.isHashBlocked(siteEntry.rootState.rootSha256).blocked) {
+        throw new GatewayError(451, "Site removed", "This site has been removed from this gateway.", {
+          code: "GATEWAY_BLOCKED",
+          cacheControl: CACHE_CONTROL_BLOCKED,
+        });
+      }
+      return siteEntry.rootState;
+    }
+
+    return rootSingleFlight.run(`chain:${name}`, async () => {
+      let page;
+      try {
+        page = await resolveOnChainPageWithDerived(config.sequencer, config.registry, name, derived, {
+          now: now(),
+          fetchImpl,
+          timeoutMs: config.rpcTimeoutMs,
+        });
+      } catch (err) {
+        if (siteEntry.rootState && siteEntry.rootState.source === "chain") {
+          if (blocklist.isHashBlocked(siteEntry.rootState.rootSha256).blocked) {
+            throw new GatewayError(451, "Site removed", "This site has been removed from this gateway.", {
+              code: "GATEWAY_BLOCKED",
+              cacheControl: CACHE_CONTROL_BLOCKED,
+            });
+          }
+          return siteEntry.rootState;
+        }
+        if (isTimeoutError(err)) {
+          throw new GatewayError(504, "Chain timeout", "LNS sequencer timed out reading this on-chain page.");
+        }
+        throw new GatewayError(502, "Chain lookup failed", "Could not read this on-chain page.");
+      }
+
+      if (!page || !page.body || page.body.length === 0) {
+        return null;
+      }
+      if (page.body.length > MAX_ONCHAIN_PAGE_BYTES) {
+        throw new GatewayError(413, "Page too large", "On-chain page exceeds maximum allowed size.", {
+          cacheControl: CACHE_CONTROL_NOT_FOUND,
+        });
+      }
+
+      const rootSha = sha256Hex(page.body);
+      const blocked = blocklist.isHashBlocked(rootSha);
+      if (blocked.blocked) {
+        throw new GatewayError(451, "Site removed", "This site has been removed from this gateway.", {
+          code: "GATEWAY_BLOCKED",
+          cacheControl: CACHE_CONTROL_BLOCKED,
+        });
+      }
+
+      if (siteEntry.rootState && siteEntry.rootState.rootSha256 === rootSha && siteEntry.rootState.source === "chain") {
+        siteEntry.rootState.fetchedAt = now();
+        return siteEntry.rootState;
+      }
+
+      rotateImmEntriesForNewRoot(siteEntry, now());
+
+      const ct = String(page.contentType || "text/html").toLowerCase();
+      const decodedBody = new TextDecoder("utf-8", { fatal: false }).decode(page.body);
+
+      let state;
+      if (isLinksContentType(ct) || isLinksListText(decodedBody)) {
+        if (page.body.length >= MAX_ONCHAIN_LINKS_BYTES) {
+          throw new GatewayError(502, "Invalid on-chain links list", "On-chain lns-links/1 root list exceeds 10 KiB.");
+        }
+        const parsed = parseLinksList(decodedBody);
+        if (!parsed.ok) {
+          throw new GatewayError(502, "Invalid on-chain links list", "On-chain lns-links/1 root list is malformed.");
+        }
+        state = {
+          kind: "links",
+          source: "chain",
+          rootCid: null,
+          rootSha256: rootSha,
+          rootList: parsed,
+          fetchedAt: now(),
+        };
+        registerFolderImmEntries(siteEntry, "/", parsed.entries);
+      } else {
+        assertNotRefusedActiveAsset("/index.html", ct);
+        const bare = bareMimeType(ct);
+        if (bare !== "text/html" && bare !== "text/plain") {
+          throw new GatewayError(415, "Unsupported page type", "On-chain page must be HTML or plain text.", {
+            cacheControl: CACHE_CONTROL_NOT_FOUND,
+          });
+        }
+        state = {
+          kind: "single",
+          source: "chain",
+          rootCid: null,
+          rootSha256: rootSha,
+          bytes: page.body,
+          contentType: ct,
+          fetchedAt: now(),
+        };
+      }
+
+      siteEntry.rootState = state;
+      return state;
+    });
+  }
+
+  function makeSubresourceResolvers(siteEntry, rootState, currentFolderEntries = null, currentCanonicalDir = "/") {
+    const cidToImmOrPath = new Map();
+    if (rootState.kind === "manifest") {
+      for (const [sitePath, entry] of Object.entries(rootState.manifest.files)) {
+        if (entry.sha256) {
+          cidToImmOrPath.set(entry.cid, sitePath);
+        }
+      }
+    } else if (rootState.kind === "links") {
+      // Register files from root folder and current folder for listed cid:// resolution
+      const addEntries = (dir, entries) => {
+        if (!Array.isArray(entries)) return;
+        const prefix = !dir || dir === "/" ? "" : dir.replace(/\/+$/, "");
+        for (const e of entries) {
+          if (e && e.kind === "file" && e.sha256 && SHA256_RE.test(e.sha256)) {
+            const p = `${prefix}/${e.name}`;
+            if (!cidToImmOrPath.has(e.cid)) cidToImmOrPath.set(e.cid, p);
+          }
+        }
+      };
+      addEntries("/", rootState.rootList?.entries);
+      addEntries(currentCanonicalDir, currentFolderEntries);
+    }
+
+    const resolveAssetUrl = (cleanSitePath) => {
+      if (rootState.kind === "manifest") {
+        const entry = rootState.manifest.files[cleanSitePath];
+        if (entry && entry.sha256) {
+          const fname = basename(cleanSitePath);
+          return `/_imm/${entry.sha256.toLowerCase()}/${encodePathSegment(fname)}`;
+        }
+        return null;
+      }
+      if (rootState.kind === "links") {
+        // Synchronous lookup through rootList + already-cached verified folders (zero extra Storage calls)
+        const traversedShas = [];
+        const res = resolveLinksSync(
+          rootState.rootList,
+          cleanSitePath,
+          (dirCid, dirSha) => {
+            const exp = typeof dirSha === "string" ? dirSha.trim().toLowerCase() : "";
+            if (!SHA256_RE.test(exp)) return { ok: false, error: "unpinned" };
+            if (blocklist.isHashBlocked(exp).blocked) return { ok: false, error: "blocked" };
+            const hit = folderCache.get(exp);
+            if (!hit) return { ok: false, error: "uncached" };
+            traversedShas.push(exp);
+            return { ok: true, list: hit.list, sha256: hit.sha256 };
+          },
+        );
+        if (res.ok && res.foldersVerified && res.entry && res.entry.sha256 && SHA256_RE.test(res.entry.sha256)) {
+          registerImmEntry(siteEntry, res.entry.sha256, {
+            cid: res.entry.cid,
+            sitePath: res.resolvedPath,
+            folderSha256s: traversedShas,
+          });
+          return `/_imm/${res.entry.sha256.toLowerCase()}/${encodePathSegment(res.entry.name)}`;
+        }
+        return null;
+      }
+      return null;
+    };
+
+    // Only resolve cid:// URLs that exist in the site's verified tree; drop unlisted cid://
+    const resolveCidUrl = (cid) => {
+      const mappedPath = cidToImmOrPath.get(cid);
+      return mappedPath || null;
+    };
+
+    return { resolveAssetUrl, resolveCidUrl };
+  }
+
+  function sendContentResponse(
+    req,
+    res,
+    {
+      name,
+      rootSha256,
+      fileSha256,
+      source,
+      sitePath,
+      rawBytes,
+      allowIndex,
+      cacheControl,
+      etag,
+      forceHtml = false,
+      resolveCidUrl = null,
+      resolveAssetUrl = null,
+    },
+  ) {
+    assertNotRefusedActiveAsset(sitePath);
+    // Content-Type comes ONLY from the extension allowlist (never manifest / Storage / sniffing).
+    const served = forceHtml
+      ? { contentType: "text/html; charset=utf-8", kind: "html", download: false, allowCors: false }
+      : servedTypeForPath(sitePath);
+    const kind = served.kind;
+    const isDownload = served.download;
+    let outContentType = served.contentType;
+    let csp = ASSET_HTTP_CSP;
+    let allowCors = served.allowCors;
+
+    if (kind === "html") {
+      outContentType = "text/html; charset=utf-8";
+      csp = GATEWAY_HTTP_CSP;
+      allowCors = false;
+    } else if (kind === "css") {
+      outContentType = "text/css; charset=utf-8";
+      csp = ASSET_HTTP_CSP;
+      allowCors = true;
+    } else if (kind === "svg") {
+      outContentType = "image/svg+xml; charset=utf-8";
+      csp = SVG_HTTP_CSP;
+      allowCors = true;
+    }
+
+    // Sanitized output changes when the sanitizer does, even for the same source bytes: tag the ETag with the
+    // sanitizer revision so CDN / browser revalidation after a gateway upgrade gets the new body, not a 304.
+    if (kind === "html" || kind === "css" || kind === "svg") {
+      etag = /"$/.test(etag) ? `${etag.slice(0, -1)}-${SANITIZER_REVISION}"` : `${etag}-${SANITIZER_REVISION}`;
+    }
+    applySecurityHeaders(res, { allowIndex, csp, allowCors });
+    res.setHeader("Cache-Control", cacheControl);
+    res.setHeader("ETag", etag);
+
+    if (ifNoneMatchMatches(req.headers["if-none-match"], etag)) {
+      res.statusCode = 304;
+      res.end();
+      return;
+    }
+
+    let outBytes;
+    if (kind === "html" || kind === "css" || kind === "svg") {
+      const renderKey =
+        kind === "html"
+          ? `html:${name}:${rootSha256}:${fileSha256}:${source}:${forceHtml ? 1 : 0}:${sitePath}`
+          : `${kind}:${name}:${rootSha256}:${fileSha256}:${sitePath}`;
+      const cachedRender = renderCache.get(renderKey);
+      if (cachedRender) {
+        outBytes = cachedRender;
+      } else {
+        const text = new TextDecoder("utf-8", { fatal: false }).decode(rawBytes);
+        let safeText;
+        if (kind === "html") {
+          safeText = sanitizeHtml(text, {
+            name,
+            hash: rootSha256,
+            source,
+            sitePath,
+            verified: true,
+            urlMode: "subdomain",
+            gatewayDomain: config.domain,
+            abuseUrl: config.abuseUrl,
+            resolveCidUrl,
+            resolveAssetUrl,
+          });
+        } else if (kind === "css") {
+          safeText = sanitizeCss(text, name, {
+            sitePath,
+            urlMode: "subdomain",
+            resolveCidUrl,
+            resolveAssetUrl,
+          });
+        } else {
+          safeText = sanitizeSvg(text, name, {
+            sitePath,
+            urlMode: "subdomain",
+            gatewayDomain: config.domain,
+            resolveCidUrl,
+            resolveAssetUrl,
+          });
+        }
+        outBytes = Buffer.from(safeText, "utf-8");
+        renderCache.set(renderKey, outBytes);
+      }
+    } else {
+      outBytes = Buffer.isBuffer(rawBytes) ? rawBytes : Buffer.from(rawBytes);
+    }
+
+    res.setHeader("Content-Type", outContentType);
+    if (isDownload) {
+      res.setHeader("Content-Disposition", `attachment; filename="${safeDispositionFilename(sitePath)}"`);
+    }
+    res.setHeader("Content-Length", String(outBytes.length));
+    res.statusCode = 200;
+    if (req.method === "HEAD") {
+      res.end();
+    } else {
+      res.end(outBytes);
+    }
+  }
+
+  async function handleRequest(req, res) {
+    let parsedHostName = "";
+    // Per-request abort: fires when the client goes away or the overall request deadline passes, and cancels any
+    // Storage download this request is the last one waiting for.
+    const reqController = new AbortController();
+    const reqSignal = reqController.signal;
+    const deadline = setTimeout(() => {
+      reqController.abort(
+        new GatewayError(504, "Gateway timeout", "This request took too long. Please retry shortly or open it in LNS Browser.", {
+          cacheControl: CACHE_CONTROL_NO_STORE,
+        }),
+      );
+    }, config.requestTimeoutMs);
+    deadline.unref?.();
+    const onClose = () => {
+      if (!res.writableFinished) reqController.abort(new ClientGoneError());
+    };
+    if (typeof res.on === "function") res.on("close", onClose);
+    try {
+      await handleRequestInner(req, res, reqSignal, (n) => {
+        parsedHostName = n;
+      });
+    } catch (err) {
+      if (err instanceof ClientGoneError || reqSignal.reason instanceof ClientGoneError) {
+        try {
+          res.destroy?.();
+        } catch {}
+        return;
+      }
+      sendErrorResponse(req, res, err, parsedHostName);
+    } finally {
+      clearTimeout(deadline);
+      if (typeof res.off === "function") res.off("close", onClose);
+    }
+  }
+
+  async function handleRequestInner(req, res, reqSignal, setHostName) {
+    {
+      // Read the peer address before any await: it can turn undefined once the client disconnects.
+      const remoteAddress = req.socket?.remoteAddress;
+      await ensureInitialized();
+
+      const rawPathOnly = String(req.url || "/").split("#")[0].split("?")[0] || "/";
+
+      // Loopback-only authenticated cache invalidation hook (`POST /_admin/invalidate`) for `lns publish`
+      // so origin `siteCache` is cleared BEFORE Cloudflare is purged. Disabled unless admin token is configured.
+      if (
+        req.method === "POST" &&
+        rawPathOnly === "/_admin/invalidate" &&
+        loadedAdminToken &&
+        isLoopbackHostHeader(req.headers.host) &&
+        isLoopbackRemoteAddress(remoteAddress)
+      ) {
+        const auth = String(req.headers.authorization || "");
+        const m = /^Bearer\s+(\S+)$/i.exec(auth.trim());
+        if (!m || !tokensEqual(m[1], loadedAdminToken)) {
+          sendStatusPage(req, res, {
+            status: 403,
+            title: "Forbidden",
+            message: "Invalid admin token.",
+            cacheControl: CACHE_CONTROL_NO_STORE,
+            abuseUrl: config.abuseUrl,
+          });
+          return;
+        }
+        let body;
+        try {
+          const raw = await readRequestBodyCapped(req, 4096);
+          body = JSON.parse(raw.toString("utf-8") || "{}");
+        } catch {
+          sendStatusPage(req, res, {
+            status: 400,
+            title: "Bad request",
+            message: "Invalid invalidation payload.",
+            cacheControl: CACHE_CONTROL_NO_STORE,
+            abuseUrl: config.abuseUrl,
+          });
+          return;
+        }
+        const target = typeof body?.name === "string" ? body.name.trim().toLowerCase() : "";
+        if (target === "*") {
+          clearSiteCache(null, { soft: true });
+        } else if (isValidName(target)) {
+          clearSiteCache(target, { soft: true });
+        } else {
+          sendStatusPage(req, res, {
+            status: 400,
+            title: "Bad request",
+            message: "Invalid LNS name.",
+            cacheControl: CACHE_CONTROL_NO_STORE,
+            abuseUrl: config.abuseUrl,
+          });
+          return;
+        }
+        applySecurityHeaders(res, { allowIndex: false, csp: ASSET_HTTP_CSP, allowCors: false });
+        res.setHeader("Content-Type", "application/json; charset=utf-8");
+        res.setHeader("Cache-Control", CACHE_CONTROL_NO_STORE);
+        const out = Buffer.from(JSON.stringify({ ok: true, invalidated: target }), "utf-8");
+        res.setHeader("Content-Length", String(out.length));
+        res.statusCode = 200;
+        res.end(out);
+        return;
+      }
+
+      if (req.method !== "GET" && req.method !== "HEAD") {
+        sendStatusPage(req, res, {
+          status: 405,
+          title: "Method not allowed",
+          message: "Only GET and HEAD requests are supported.",
+          cacheControl: CACHE_CONTROL_NO_STORE,
+          abuseUrl: config.abuseUrl,
+          allowHeader: "GET, HEAD",
+        });
+        return;
+      }
+
+      const hostInfo = parseGatewayHost(req.headers.host, config.domain);
+      if (!hostInfo.ok) {
+        sendStatusPage(req, res, {
+          status: 404,
+          title: "Not found",
+          message: "No LNS site is served at this host.",
+          cacheControl: CACHE_CONTROL_NOT_FOUND,
+          abuseUrl: config.abuseUrl,
+        });
+        return;
+      }
+
+      const name = hostInfo.name;
+      setHostName(name);
+
+      // One URL per file: non-canonical spellings (%62rowser, %2F, lowercase hex, dot segments, //) are 404s,
+      // so they cannot be used to bust the CDN cache and pull the same bytes from origin again and again.
+      const reqPath = isCanonicalRequestPath(rawPathOnly) ? safeDecodeRequestPath(req.url) : null;
+      if (reqPath === null) {
+        sendStatusPage(req, res, {
+          status: 404,
+          title: "Invalid path",
+          message: "The requested path is invalid.",
+          cacheControl: CACHE_CONTROL_NOT_FOUND,
+          abuseUrl: config.abuseUrl,
+          name,
+        });
+        return;
+      }
+
+      // Blocklist check by name BEFORE Argon2id or LEZ lookup
+      await blocklist.maybeReload();
+      if (blocklist.isNameBlocked(name).blocked) {
+        sendStatusPage(req, res, {
+          status: 451,
+          title: "Site removed",
+          message: `lns://${name} has been removed from this gateway.`,
+          cacheControl: CACHE_CONTROL_BLOCKED,
+          abuseUrl: config.abuseUrl,
+          name,
+        });
+        return;
+      }
+
+      const siteEntry = await resolveSiteEntry(name);
+      if (!siteEntry) {
+        sendNoSitePage(req, res);
+        return;
+      }
+
+      const texts = siteEntry.record.texts || {};
+      if (String(texts.gateway || "").trim().toLowerCase() === "off") {
+        sendNoSitePage(req, res);
+        return;
+      }
+
+      const allowIndex = String(texts["gateway.index"] || "").trim().toLowerCase() === "on";
+      const rootState = await loadSiteRoot(siteEntry, reqSignal);
+      if (!rootState) {
+        sendNoSitePage(req, res);
+        return;
+      }
+
+      // Route 1: Content-addressed immutable asset (`/_imm/<sha256>/<filename>`)
+      const immMatch = IMM_PATH_RE.exec(reqPath);
+      if (immMatch) {
+        const wantedSha = immMatch[1].toLowerCase();
+        const nowMs = now();
+        const immEntry = siteEntry.immEntries ? siteEntry.immEntries.get(wantedSha) : null;
+        // The file name must be exactly the asset's own name: `/_imm/<sha>/<anything>` is not a cache-buster.
+        // Return `no-store` on `/_imm/` 404s for valid existing sites so cold-start subfolder asset misses never poison CDN.
+        if (!immEntry || nowMs >= immEntry.expiresAt || immMatch[2] !== basename(immEntry.sitePath)) {
+          sendStatusPage(req, res, {
+            status: 404,
+            title: "Not found",
+            message: "The requested immutable asset was not found for this site.",
+            cacheControl: CACHE_CONTROL_NO_STORE,
+            abuseUrl: config.abuseUrl,
+            name,
+          });
+          return;
+        }
+        const immFolderBlocked =
+          Array.isArray(immEntry.folderSha256s) &&
+          immEntry.folderSha256s.some((folderSha) => blocklist.isHashBlocked(folderSha).blocked);
+        if (blocklist.isHashBlocked(wantedSha).blocked || immFolderBlocked) {
+          sendStatusPage(req, res, {
+            status: 451,
+            title: "Site removed",
+            message: "This content has been removed from this gateway.",
+            cacheControl: CACHE_CONTROL_BLOCKED,
+            abuseUrl: config.abuseUrl,
+            name,
+          });
+          return;
+        }
+        const maxBytes = isBinaryDownloadPath(immEntry.sitePath) ? config.maxDownloadBytes : config.maxInlineBytes;
+        assertNotRefusedActiveAsset(immEntry.sitePath);
+        const blob = await fetchVerifiedBlob(immEntry.cid, wantedSha, {
+          maxBytes,
+          expectedSize: immEntry.size ?? null,
+          site: name,
+          signal: reqSignal,
+        });
+        const { resolveAssetUrl, resolveCidUrl } = makeSubresourceResolvers(siteEntry, rootState);
+        sendContentResponse(req, res, {
+          name,
+          rootSha256: rootState.rootSha256,
+          fileSha256: wantedSha,
+          source: rootState.source,
+          sitePath: immEntry.sitePath,
+          rawBytes: blob.bytes,
+          allowIndex,
+          cacheControl: CACHE_CONTROL_IMMUTABLE,
+          etag: `"${wantedSha}"`,
+          resolveCidUrl,
+          resolveAssetUrl,
+        });
+        return;
+      }
+
+      // Route 2: Single-file CID or on-chain single page
+      if (rootState.kind === "single") {
+        const cleanPath = normalizeSitePath(reqPath);
+        if (cleanPath !== "/" && cleanPath !== "/index.html") {
+          sendStatusPage(req, res, {
+            status: 404,
+            title: "Not found",
+            message: `That path does not exist on lns://${name}.`,
+            cacheControl: CACHE_CONTROL_NOT_FOUND,
+            abuseUrl: config.abuseUrl,
+            name,
+          });
+          return;
+        }
+        const bare = bareMimeType(rootState.contentType);
+        const rawHtmlBytes =
+          bare === "text/plain"
+            ? Buffer.from(
+                wrapPlainTextAsHtml(name, new TextDecoder("utf-8", { fatal: false }).decode(rootState.bytes)),
+                "utf-8",
+              )
+            : rootState.bytes;
+        sendContentResponse(req, res, {
+          name,
+          rootSha256: rootState.rootSha256,
+          fileSha256: rootState.rootSha256,
+          source: rootState.source,
+          sitePath: "/index.html",
+          rawBytes: rawHtmlBytes,
+          allowIndex,
+          cacheControl: CACHE_CONTROL_SHORT,
+          etag: `"html-${rootState.rootSha256.slice(0, 24)}"`,
+          forceHtml: true,
+        });
+        return;
+      }
+
+      // Route 3: Per-folder `lns-links/1` site
+      if (rootState.kind === "links") {
+        const loadFolderList = async (cid, expectedSha256) => {
+          const blob = await fetchVerifiedBlob(cid, expectedSha256, {
+            maxBytes: Math.min(config.maxInlineBytes, MAX_LINKS_OR_MANIFEST_BYTES),
+            site: name,
+            signal: reqSignal,
+          });
+          let text;
+          try {
+            text = new TextDecoder("utf-8", { fatal: true }).decode(blob.bytes);
+          } catch {
+            throw new GatewayError(502, "Invalid folder list", "Subfolder list is not valid UTF-8.");
+          }
+          const parsed = parseLinksList(text);
+          if (!parsed.ok) {
+            throw new GatewayError(502, "Invalid folder list", "A subfolder lns-links/1 list is malformed.");
+          }
+          return { list: parsed, sha256: blob.sha256, byteLength: blob.bytes.length };
+        };
+
+        const resolved = await resolveLinksTree(rootState.rootList, reqPath, loadFolderList, folderCache, {
+          requireSha256: true,
+          keyBySha256: true,
+          onFolderSha: (folderSha) => {
+            if (blocklist.isHashBlocked(folderSha).blocked) {
+              throw new GatewayError(451, "Site removed", "This content has been removed from this gateway.", {
+                code: "GATEWAY_BLOCKED",
+                cacheControl: CACHE_CONTROL_BLOCKED,
+              });
+            }
+          },
+        });
+
+        if (!resolved.ok) {
+          if (resolved.status === "not_found" || resolved.status === "invalid") {
+            sendStatusPage(req, res, {
+              status: 404,
+              title: "Not found",
+              message: `That path does not exist on lns://${name}.`,
+              cacheControl: CACHE_CONTROL_NOT_FOUND,
+              abuseUrl: config.abuseUrl,
+              name,
+            });
+            return;
+          }
+          throw new GatewayError(502, "Site resolution failed", "Could not verify site folder tree.");
+        }
+
+        registerFolderImmEntries(siteEntry, resolved.canonicalDir, resolved.folderEntries, resolved.folderSha256s);
+
+        const entry = resolved.entry;
+        const targetSha = entry.sha256 ? entry.sha256.toLowerCase() : "";
+        if (!SHA256_RE.test(targetSha)) {
+          throw new GatewayError(502, "Unverified file", "Requested file is missing a pinned SHA-256 hash.");
+        }
+        if (blocklist.isHashBlocked(targetSha).blocked) {
+          sendStatusPage(req, res, {
+            status: 451,
+            title: "Site removed",
+            message: "This content has been removed from this gateway.",
+            cacheControl: CACHE_CONTROL_BLOCKED,
+            abuseUrl: config.abuseUrl,
+            name,
+          });
+          return;
+        }
+
+        const sitePath = resolved.resolvedPath;
+        assertNotRefusedActiveAsset(sitePath);
+
+        const maxBytes = isBinaryDownloadPath(sitePath) ? config.maxDownloadBytes : config.maxInlineBytes;
+        const blob = await fetchVerifiedBlob(entry.cid, targetSha, { maxBytes, site: name, signal: reqSignal });
+
+        const { resolveAssetUrl, resolveCidUrl } = makeSubresourceResolvers(
+          siteEntry,
+          rootState,
+          resolved.folderEntries,
+          resolved.canonicalDir,
+        );
+        const kind = servedTypeForPath(sitePath).kind;
+        const etag =
+          kind === "html"
+            ? `"html-${rootState.rootSha256.slice(0, 16)}-${targetSha.slice(0, 16)}"`
+            : `"${targetSha}"`;
+
+        sendContentResponse(req, res, {
+          name,
+          rootSha256: rootState.rootSha256,
+          fileSha256: targetSha,
+          source: rootState.source,
+          sitePath,
+          rawBytes: blob.bytes,
+          allowIndex,
+          cacheControl: CACHE_CONTROL_SHORT,
+          etag,
+          resolveCidUrl,
+          resolveAssetUrl,
+        });
+        return;
+      }
+
+      // Route 4: Legacy v1 `lns-site-manifest`
+      if (rootState.kind === "manifest") {
+        const cleanPath = normalizeSitePath(reqPath);
+        const files = rootState.manifest.files;
+        let matchedPath = null;
+        if (cleanPath === "/") {
+          if (files[rootState.manifest.index]) matchedPath = rootState.manifest.index;
+          else if (files["/index.html"]) matchedPath = "/index.html";
+        } else if (files[cleanPath]) {
+          matchedPath = cleanPath;
+        } else if (cleanPath.endsWith("/") && files[`${cleanPath}index.html`]) {
+          matchedPath = `${cleanPath}index.html`;
+        } else if (!cleanPath.endsWith("/") && files[`${cleanPath}/index.html`]) {
+          matchedPath = `${cleanPath}/index.html`;
+        }
+
+        if (!matchedPath) {
+          sendStatusPage(req, res, {
+            status: 404,
+            title: "Not found",
+            message: `That path does not exist on lns://${name}.`,
+            cacheControl: CACHE_CONTROL_NOT_FOUND,
+            abuseUrl: config.abuseUrl,
+            name,
+          });
+          return;
+        }
+
+        const entry = files[matchedPath];
+        if (!entry.sha256 || !SHA256_RE.test(entry.sha256)) {
+          throw new GatewayError(502, "Unverified file", "Manifest entry is missing a pinned SHA-256 hash.");
+        }
+        const targetSha = entry.sha256.toLowerCase();
+        if (blocklist.isHashBlocked(targetSha).blocked) {
+          sendStatusPage(req, res, {
+            status: 451,
+            title: "Site removed",
+            message: "This content has been removed from this gateway.",
+            cacheControl: CACHE_CONTROL_BLOCKED,
+            abuseUrl: config.abuseUrl,
+            name,
+          });
+          return;
+        }
+
+        // The manifest's own `contentType` is ignored: the served type comes from the extension only.
+        assertNotRefusedActiveAsset(matchedPath);
+
+        const maxBytes = isBinaryDownloadPath(matchedPath) ? config.maxDownloadBytes : config.maxInlineBytes;
+        if (entry.size !== null && entry.size > maxBytes) {
+          throw new GatewayError(
+            413,
+            "File too large",
+            `This file exceeds the gateway size limit (${maxBytes} bytes). Open it in LNS Browser instead.`,
+            { cacheControl: CACHE_CONTROL_NOT_FOUND },
+          );
+        }
+
+        const blob = await fetchVerifiedBlob(entry.cid, targetSha, {
+          maxBytes,
+          expectedSize: entry.size,
+          site: name,
+          signal: reqSignal,
+        });
+
+        const { resolveAssetUrl, resolveCidUrl } = makeSubresourceResolvers(siteEntry, rootState);
+        const kind = servedTypeForPath(matchedPath).kind;
+        const etag =
+          kind === "html"
+            ? `"html-${rootState.rootSha256.slice(0, 16)}-${targetSha.slice(0, 16)}"`
+            : `"${targetSha}"`;
+
+        sendContentResponse(req, res, {
+          name,
+          rootSha256: rootState.rootSha256,
+          fileSha256: targetSha,
+          source: rootState.source,
+          sitePath: matchedPath,
+          rawBytes: blob.bytes,
+          allowIndex,
+          cacheControl: CACHE_CONTROL_SHORT,
+          etag,
+          resolveCidUrl,
+          resolveAssetUrl,
+        });
+        return;
+      }
+
+      sendStatusPage(req, res, {
+        status: 404,
+        title: "Not found",
+        message: "Page not found.",
+        cacheControl: CACHE_CONTROL_NOT_FOUND,
+        abuseUrl: config.abuseUrl,
+        name,
+      });
+    }
+  }
+
+  function sendErrorResponse(req, res, err, parsedHostName) {
+    {
+      if (res.headersSent) {
+        try {
+          res.end();
+        } catch {}
+        return;
+      }
+      if (err instanceof FloodBusyError) {
+        sendStatusPage(req, res, {
+          status: 503,
+          title: "Gateway busy",
+          message: "The gateway is temporarily busy resolving new names. Please retry shortly.",
+          cacheControl: CACHE_CONTROL_NO_STORE,
+          retryAfter: err.retryAfterSeconds,
+          abuseUrl: config.abuseUrl,
+          name: parsedHostName,
+        });
+        return;
+      }
+      if (err instanceof GatewayError) {
+        sendStatusPage(req, res, {
+          status: err.status,
+          title: err.title,
+          message: err.message,
+          cacheControl: err.cacheControl,
+          retryAfter: err.retryAfter,
+          abuseUrl: config.abuseUrl,
+          name: parsedHostName,
+        });
+        return;
+      }
+      sendStatusPage(req, res, {
+        status: 502,
+        title: "Bad gateway",
+        message: "An unexpected error occurred while serving this site.",
+        cacheControl: CACHE_CONTROL_NO_STORE,
+        abuseUrl: config.abuseUrl,
+        name: parsedHostName,
+      });
+    }
+  }
+
+  return {
+    config,
+    flood,
+    blocklist,
+    storage: storageClient,
+    folderCache,
+    blobCache,
+    renderCache,
+    ensureInitialized,
+    handleRequest,
+    clearSiteCache,
+    async flushPurges() {
+      await Promise.all(Array.from(pendingPurges));
+    },
+    async close() {
+      await Promise.all(Array.from(pendingPurges));
+      await flood.flush();
+    },
+  };
+}
+
+/**
+ * Creates a Node `http.Server` bound to `createGatewayHandler(options)` with bounded timeouts and connection cap.
+ */
+export function createGatewayServer(options = {}) {
+  const gateway = createGatewayHandler(options);
+  const server = http.createServer((req, res) => {
+    gateway.handleRequest(req, res);
+  });
+  server.requestTimeout = gateway.config.requestTimeoutMs;
+  server.headersTimeout = Math.min(10_000, gateway.config.requestTimeoutMs);
+  server.keepAliveTimeout = 15_000;
+  server.maxConnections = gateway.config.maxConnections;
+  return { server, gateway };
+}
+
+function isExecutedDirectly() {
+  if (!process.argv[1]) return false;
+  const selfPath = fileURLToPath(import.meta.url);
+  try {
+    return realpathSync(selfPath) === realpathSync(resolve(process.argv[1]));
+  } catch {
+    return selfPath === resolve(process.argv[1]);
+  }
+}
+
+if (isExecutedDirectly()) {
+  const { server, gateway } = createGatewayServer();
+  await gateway.ensureInitialized();
+
+  process.on("SIGHUP", () => {
+    gateway.clearSiteCache();
+    gateway.blocklist.reload().catch(() => {});
+  });
+
+  const shutdown = async () => {
+    server.close();
+    await gateway.close();
+    process.exit(0);
+  };
+  process.on("SIGINT", shutdown);
+  process.on("SIGTERM", shutdown);
+
+  server.listen(gateway.config.port, gateway.config.host, () => {
+    console.log(
+      `lns-gateway serving *.${gateway.config.domain} on http://${gateway.config.host}:${gateway.config.port}`,
+    );
+  });
+}

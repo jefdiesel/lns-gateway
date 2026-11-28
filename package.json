@@ -1,0 +1,20 @@
+{
+  "name": "lns-gateway",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Static snapshot builder for LNS name websites (zero npm dependencies, Node 24+)",
+  "engines": {
+    "node": ">=24"
+  },
+  "bin": {
+    "lns": "./lns.mjs"
+  },
+  "scripts": {
+    "lns": "node lns.mjs",
+    "serve": "node serve.mjs",
+    "snapshot": "node snapshot.mjs",
+    "publish": "node publish.mjs",
+    "test": "node --test test/*.test.mjs"
+  }
+}
