@@ -94,9 +94,10 @@ export function buildNamesProfileArgs(
   if (avatar) {
     args.push("--avatar", avatar);
   }
-  // Only flags every `names` CLI has: `--set discover=off` (the 0.4 CLI also sends the
-  // sites-directory Remove when the name is listed, so no separate unlist flag is needed)
-  // and `--clear discover` to opt back in. `alreadyListed` is kept for callers and logs.
+  // Only flags every `names` CLI has: `--set discover=off` and `--clear discover` to opt back
+  // in. The 0.4 CLI keeps the sites directory in step on this same profile write: a `cid` site
+  // is listed (Upsert) unless discover=off, and discover=off on a listed name sends the Remove,
+  // so no separate list/unlist flag is needed. `alreadyListed` is kept for callers and logs.
   void alreadyListed;
   if (discover === false) {
     args.push("--set", "discover=off");
