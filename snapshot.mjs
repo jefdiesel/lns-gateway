@@ -8,7 +8,7 @@ import { mkdir, readdir, readFile, rm, rmdir, writeFile } from "node:fs/promises
 import { dirname, extname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { isValidName, normalizeName } from "../lns-browser/basecamp/qml/logic.mjs";
+import { isValidName, normalizeName } from "./vendor/lns-browser/logic.mjs";
 import {
   assertSupportedNode,
   checkNodeVersion,

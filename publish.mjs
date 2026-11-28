@@ -10,7 +10,7 @@ import { readdir, readFile, stat, writeFile } from "node:fs/promises";
 import { extname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { buildPublishDeepLink } from "../lns-browser/basecamp/qml/logic.mjs";
+import { buildPublishDeepLink } from "./vendor/lns-browser/logic.mjs";
 import {
   assertSupportedNode,
   DEFAULT_CONFIG,
