@@ -30,6 +30,8 @@ Sites hosted on LNS names are modern web with no build step:
 6. Sanitizes HTML, CSS, and SVG:
    - strips scripts, event handlers, frames, objects, meta redirects, and external subresources;
    - rewrites `lns://other` links to `/lns/other/` and scopes root-relative paths under `/lns/<name>/`;
+     (the subdomain gateway rewrites `lns://other/path` to `https://other.<GATEWAY_DOMAIN>/path` instead, and a
+     site's own `lns://<name>/path` to `/path`; an `lns://` link whose name is not a valid LNS name loses its href);
    - adds a strict `<meta http-equiv="Content-Security-Policy">` (`default-src 'none'; script-src 'none'; connect-src 'none'; ...`) and `no-referrer`;
    - adds a small header bar: `lns://<name> · verified <hash> · from chain/CID`.
 7. Writes `out/lns/<name>/...` and `out/lns/index.json` (`name`, `source`, `hash`, `time`) **only when content changes**.
@@ -158,7 +160,7 @@ Step 1 checks every `.html`/`.htm` page in `folder` (same skips as the upload: d
 | --- | --- | --- |
 | Contrast (WCAG 2.2 AA thresholds) | Text below 4.5:1, or below 3:1 for large text (24px, or 18.66px and bold). Checked twice: light, then dark (`@media (prefers-color-scheme: dark)` applied). | A dark-pass failure where the page sets no background, so the Names Browser's dark background is used ("set a background colour for dark mode"). |
 | Headings | A level skipped going down (`h2` then `h4`); an empty heading. | No `h1`, or more than one. |
-| Names | A link, button, `svg role="img"`, form field or `iframe` with no name; an `img` with no `alt` (even with `aria-label`); `alt=""` on an image that is a link's or a `figure`'s only content. | Link text that is only "click here", "here", "read more", "link" (and a few like them); the same link text going to different places; the same `alt` on different images; `alt` under 4 words, a file name, just "image"/"photo"/"picture"/"logo", or starting "image of"/"photo of"/"picture of"; promotional words in `alt` ("stunning", "best", "unlock", "experience", "!" and others; the word is quoted). |
+| Names | A link, button, `svg role="img"`, form field or `iframe` with no name; an `img` with no `alt` (even with `aria-label`); `alt=""` on an image that is a link's or a `figure`'s only content. | Link text that is only "click here", "here", "read more", "link" (and a few like them); the same link text going to different places; the same `alt` on different images; `alt` under 4 words, a file name, just "image"/"photo"/"picture"/"logo", or starting "image of"/"photo of"/"picture of"; promotional words in `alt` ("stunning", "best", "unlock", "experience", "!" and others; the word is quoted); an absolute link to an LNS site on a gateway (`https://vest.lnsweb.online/`, `https://vest.nameswallet.app/`; not reserved hosts like `lez` or `www`): "use lns://vest instead" (`lns-link-gateway`; LNS browsers open `lns://` directly and the https gateway rewrites it to the https address). |
 | Basics | No `<html lang>`; no or empty `<title>`; `meta viewport` with `user-scalable=no` or `maximum-scale` below 2. | |
 
 Every alt finding prints one line of guidance: *Describe the image as if to someone who has never seen it: what is in it, what is happening, any text it shows. Plain words, no selling.*
