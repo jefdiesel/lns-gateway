@@ -28,7 +28,9 @@ All settings are validated by `lns-gateway/gateway-config.mjs`:
 | `LNS_REGISTRY` | `6Yxj5k8AiuBSuMAYVQFGrYKjJGUSSaWWgoB9D9XXN3gA` | LNS registry program account ID. |
 | `GATEWAY_ABUSE_URL` | `https://<GATEWAY_DOMAIN>/abuse` | Abuse report URL shown in the top banner and error pages. |
 | `GATEWAY_MAX_INLINE` | `10485760` (10 MiB) | Max size for inline HTML/CSS/SVG/image/font assets. |
-| `GATEWAY_MAX_DOWNLOAD` | `26214400` (25 MiB) | Max size for downloadable binaries (`.lgx`, `.zip`, `.pdf`, `.wasm`, etc.). |
+| `GATEWAY_MAX_DOWNLOAD` | `26214400` (25 MiB) | Max size for downloadable binaries (`.lgx`, `.zip`, `.pdf`, `.wasm`, etc.) and for audio/video (`.mp4`, `.webm`, `.mp3`, `.ogg`, `.wav`). |
+
+**Media and byte ranges.** Unsanitized files (media, images, fonts, `.vtt` captions, downloads, the raw route) are sent with `Accept-Ranges: bytes`. A single `Range: bytes=…` gets `206` with `Content-Range`, cut from the copy whose whole-file SHA-256 was already checked (a range is never served from unchecked bytes); an unsatisfiable or malformed `bytes=` range gets `416` (`Content-Range: bytes */<size>`, `no-store`); several ranges, other units or a stale `If-Range` get the whole file (`200`). Sanitized HTML/CSS/SVG are never ranged. `.vtt` is served as `text/vtt; charset=utf-8` with `Access-Control-Allow-Origin: *`, for `<track>`.
 | `GATEWAY_BLOCKLIST` | *(none)* | Path to blocklist file (JSON `{ names, roots, blobs }` or line-based text). Hot-reloaded on change or `SIGHUP`. |
 | `GATEWAY_KNOWN_NAMES_FILE` | *(none)* | Path to persistent known-names JSON index on disk so real sites bypass Argon2id across restarts. |
 | `GATEWAY_ARGON2_CONCURRENCY` | `2` | Max concurrent unknown-name Argon2id derivations (caps Argon2id RAM at `N * 64 MiB`). |

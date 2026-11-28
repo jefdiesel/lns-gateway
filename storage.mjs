@@ -47,6 +47,7 @@ const MIME_BY_EXT = {
   ".mp3": "audio/mpeg",
   ".mp4": "video/mp4",
   ".webm": "video/webm",
+  ".vtt": "text/vtt; charset=utf-8",
 };
 
 const EXT_BY_MIME = {
@@ -68,6 +69,7 @@ const EXT_BY_MIME = {
   "audio/mpeg": ".mp3",
   "video/mp4": ".mp4",
   "video/webm": ".webm",
+  "text/vtt": ".vtt",
 };
 
 export function bareMimeType(contentType = "application/octet-stream") {

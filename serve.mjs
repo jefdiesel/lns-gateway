@@ -121,6 +121,8 @@ const SERVED_TYPES = Object.freeze({
   ".wav": "audio/wav",
   ".mp4": "video/mp4",
   ".webm": "video/webm",
+  // WebVTT captions for <track>: plain text, never rendered as a document (nosniff), CORS like other media.
+  ".vtt": "text/vtt; charset=utf-8",
 });
 
 // Only subresource asset types needed by sandboxed pages (CSS, images, fonts, media) get `ACAO: *`.
@@ -143,7 +145,80 @@ const CORS_ASSET_EXTENSIONS = new Set([
   ".wav",
   ".mp4",
   ".webm",
+  ".vtt",
 ]);
+
+// Audio/video files may be as large as the download cap (they are streamed with Range), not the inline cap.
+const MEDIA_EXTENSIONS = new Set([".mp4", ".webm", ".mp3", ".ogg", ".wav"]);
+
+/** True for audio/video site paths (.mp4/.webm/.mp3/.ogg/.wav). */
+export function isMediaPath(sitePath) {
+  const clean = String(sitePath || "").split(/[?#]/)[0];
+  return MEDIA_EXTENSIONS.has(extname(clean).toLowerCase());
+}
+
+/** Size cap for a site path: the download cap for binary downloads and media, the inline cap for everything else. */
+export function maxBytesForSitePath(sitePath, { maxInlineBytes, maxDownloadBytes }) {
+  return isBinaryDownloadPath(sitePath) || isMediaPath(sitePath) ? maxDownloadBytes : maxInlineBytes;
+}
+
+/**
+ * Parses a Range header against a body of `size` bytes (RFC 9110 §14).
+ * Returns null when the header should be ignored (absent, another unit, or several ranges: the whole body is sent),
+ * `{ unsatisfiable: true }` for a malformed or out-of-range `bytes=` range (416), else `{ start, end }` (inclusive).
+ */
+export function parseByteRange(header, size) {
+  if (header === undefined || header === null) return null;
+  const m = /^\s*bytes\s*=\s*(.*?)\s*$/i.exec(String(header));
+  if (!m) return null;
+  const spec = m[1];
+  if (spec.includes(",")) return null;
+  const r = /^(\d*)\s*-\s*(\d*)$/.exec(spec);
+  if (!r || (r[1] === "" && r[2] === "")) return { unsatisfiable: true };
+  if (r[1] === "") {
+    const suffix = Number(r[2]);
+    if (!(suffix > 0) || size <= 0) return { unsatisfiable: true };
+    return { start: Math.max(0, size - suffix), end: size - 1 };
+  }
+  const start = Number(r[1]);
+  if (!Number.isSafeInteger(start) || start >= size) return { unsatisfiable: true };
+  if (r[2] === "") return { start, end: size - 1 };
+  const last = Number(r[2]);
+  if (last < start) return { unsatisfiable: true };
+  return { start, end: Math.min(last, size - 1) };
+}
+
+/**
+ * Sends already-verified bytes, honouring a single byte Range (206 / 416) and If-Range (strong ETag only).
+ * Callers must have checked the WHOLE body against its pinned SHA-256 first; ranges are cut from that verified copy.
+ */
+function sendBytesWithRanges(req, res, bytes, etag) {
+  const body = Buffer.isBuffer(bytes) ? bytes : Buffer.from(bytes);
+  const size = body.length;
+  res.setHeader("Accept-Ranges", "bytes");
+  let range = parseByteRange(req.headers?.range, size);
+  const ifRange = req.headers?.["if-range"];
+  if (range && ifRange !== undefined && (String(ifRange).trim() !== etag || String(etag).startsWith("W/"))) range = null;
+  if (range && range.unsatisfiable) {
+    res.statusCode = 416;
+    res.setHeader("Cache-Control", CACHE_CONTROL_NO_STORE);
+    res.setHeader("Content-Range", `bytes */${size}`);
+    res.setHeader("Content-Length", "0");
+    res.end();
+    return;
+  }
+  let out = body;
+  if (range) {
+    out = body.subarray(range.start, range.end + 1);
+    res.statusCode = 206;
+    res.setHeader("Content-Range", `bytes ${range.start}-${range.end}/${size}`);
+  } else {
+    res.statusCode = 200;
+  }
+  res.setHeader("Content-Length", String(out.length));
+  if (req.method === "HEAD") res.end();
+  else res.end(out);
+}
 
 /** Content-Type, sanitizer kind, download flag, and CORS flag for a site path, from its extension only. */
 export function servedTypeForPath(sitePath) {
@@ -1427,7 +1502,7 @@ export function createGatewayHandler({
       entries.set(cid, { sha256: sha, ...info });
       return true;
     };
-    const fileMax = (sitePath) => (isBinaryDownloadPath(sitePath) ? config.maxDownloadBytes : config.maxInlineBytes);
+    const fileMax = (sitePath) => maxBytesForSitePath(sitePath, config);
 
     if (rootState.kind === "single") {
       if (rootState.source === "cid") add(rootState.rootCid, rootState.rootSha256, { maxBytes: config.maxInlineBytes, folderSha256s: [] });
@@ -1672,6 +1747,11 @@ export function createGatewayHandler({
     res.setHeader("Content-Type", outContentType);
     if (isDownload) {
       res.setHeader("Content-Disposition", `attachment; filename="${safeDispositionFilename(sitePath)}"`);
+    }
+    if (kind !== "html" && kind !== "css" && kind !== "svg") {
+      // Unmodified, already hash-verified bytes: byte ranges (media seeking) are cut from this verified copy.
+      sendBytesWithRanges(req, res, outBytes, etag);
+      return;
     }
     res.setHeader("Content-Length", String(outBytes.length));
     res.statusCode = 200;
@@ -1920,10 +2000,7 @@ export function createGatewayHandler({
         }
         res.setHeader("Content-Type", "application/octet-stream");
         res.setHeader("Content-Disposition", `attachment; filename="${cid}"`);
-        res.setHeader("Content-Length", String(blob.bytes.length));
-        res.statusCode = 200;
-        if (req.method === "HEAD") res.end();
-        else res.end(Buffer.isBuffer(blob.bytes) ? blob.bytes : Buffer.from(blob.bytes));
+        sendBytesWithRanges(req, res, blob.bytes, etag);
         return;
       }
 
@@ -1960,7 +2037,7 @@ export function createGatewayHandler({
           });
           return;
         }
-        const maxBytes = isBinaryDownloadPath(immEntry.sitePath) ? config.maxDownloadBytes : config.maxInlineBytes;
+        const maxBytes = maxBytesForSitePath(immEntry.sitePath, config);
         assertNotRefusedActiveAsset(immEntry.sitePath);
         const blob = await fetchVerifiedBlob(immEntry.cid, wantedSha, {
           maxBytes,
@@ -2093,7 +2170,7 @@ export function createGatewayHandler({
         const sitePath = resolved.resolvedPath;
         assertNotRefusedActiveAsset(sitePath);
 
-        const maxBytes = isBinaryDownloadPath(sitePath) ? config.maxDownloadBytes : config.maxInlineBytes;
+        const maxBytes = maxBytesForSitePath(sitePath, config);
         const blob = await fetchVerifiedBlob(entry.cid, targetSha, { maxBytes, site: name, signal: reqSignal });
 
         const { resolveAssetUrl, resolveCidUrl } = makeSubresourceResolvers(
@@ -2172,7 +2249,7 @@ export function createGatewayHandler({
         // The manifest's own `contentType` is ignored: the served type comes from the extension only.
         assertNotRefusedActiveAsset(matchedPath);
 
-        const maxBytes = isBinaryDownloadPath(matchedPath) ? config.maxDownloadBytes : config.maxInlineBytes;
+        const maxBytes = maxBytesForSitePath(matchedPath, config);
         if (entry.size !== null && entry.size > maxBytes) {
           throw new GatewayError(
             413,
