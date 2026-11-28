@@ -21,6 +21,17 @@ import {
   resolveOnChainPage,
   sha256Hex,
 } from "./derive.mjs";
+import {
+  buildRingFiles,
+  computeHeadCommitHex,
+  encryptGatedFile,
+  encryptGatedMap,
+  GATE_MAP_FILENAME,
+  GATE_MAP_VERSION,
+  hexToBytes32,
+  normalizeGatePaths,
+  opaqueFilename,
+} from "./gate.mjs";
 import { stripScriptTags } from "./icon.mjs";
 import {
   cmpCodePoint,
@@ -354,11 +365,176 @@ function shellQuoteIfNeeded(arg) {
   return `"${s.replace(/["\\$`]/g, "\\$&")}"`;
 }
 
-export function buildNamesProfileCommand(name, { rootCid, rootSha256, avatar = null }) {
+/**
+ * Encrypts configured gated folders in-memory (leaving all public paths untouched):
+ * - Replaces files under each gated folder prefix (e.g. `members/`) with opaque `.bin`
+ *   AES-256-GCM ciphertext blobs (`LNSG1 || epoch || nonce || ct || tag`) plus an
+ *   encrypted `lns-gate.map` giving the real relative names and MIME types.
+ * - Keeps every gated folder's `lns-links/1` list plain so `buildRawIndex` walks it.
+ * - Writes `lns-gate.ring` (wrapping `K(epoch)` to every live holder's ML-KEM-768 key,
+ *   skipping expired tickets) into the site root.
+ */
+function applyGateToTree(rootTree, gate) {
+  if (!gate) return null;
+  const collectionHex = hexToBytes32(gate.collection, "gate.collection").toString("hex");
+  const paths = normalizeGatePaths(gate.paths);
+  const epoch = gate.epoch;
+  if (!Number.isInteger(epoch) || epoch < 1) {
+    throw new Error(`gate.epoch must be a positive integer (got ${epoch})`);
+  }
+  const epochKey = hexToBytes32(gate.epochKey, "gate.epochKey");
+  const nowMs = gate.nowMs ?? Date.now();
+  const encryptedFiles = [];
+
+  function collectSubtreeFiles(node, out) {
+    for (const f of node.files) out.push(f);
+    const subDirs = Array.from(node.dirs.entries()).sort((a, b) => cmpCodePoint(a[0], b[0]));
+    for (const [, child] of subDirs) {
+      collectSubtreeFiles(child, out);
+    }
+  }
+
+  for (const prefix of paths) {
+    const bare = prefix.slice(0, -1);
+    const segs = bare.split("/");
+    let dirNode = rootTree;
+    for (const seg of segs) {
+      dirNode = dirNode?.dirs?.get(seg) || null;
+      if (!dirNode) break;
+    }
+    if (!dirNode) {
+      throw new Error(`Gated folder "/${prefix}" does not exist or contains no publishable files`);
+    }
+
+    const plainFiles = [];
+    collectSubtreeFiles(dirNode, plainFiles);
+    plainFiles.sort((a, b) => cmpCodePoint(a.relPath, b.relPath));
+
+    const mapFiles = {};
+    const newFiles = [];
+    const seenOpaque = new Set();
+
+    for (const file of plainFiles) {
+      const relInside = file.relPath.slice(prefix.length);
+      const opaque = opaqueFilename(epochKey, relInside);
+      if (seenOpaque.has(opaque)) {
+        throw new Error(`Opaque filename collision in /${prefix} for ${relInside}`);
+      }
+      seenOpaque.add(opaque);
+      const ctBytes = encryptGatedFile(file.bytes, {
+        epoch,
+        epochKey,
+        sitePath: file.sitePath,
+      });
+      const opaqueRel = `${prefix}${opaque}`;
+      const opaqueSha = sha256Hex(ctBytes);
+      mapFiles[relInside] = {
+        opaque,
+        epoch,
+        contentType: file.contentType,
+        size: file.bytes.length,
+        plaintextSha256: file.sha256,
+        ciphertextSha256: opaqueSha,
+      };
+      newFiles.push({
+        name: opaque,
+        relPath: opaqueRel,
+        sitePath: `/${opaqueRel}`,
+        bytes: ctBytes,
+        size: ctBytes.length,
+        sha256: opaqueSha,
+        contentType: "application/octet-stream",
+      });
+      encryptedFiles.push({
+        plainPath: file.sitePath,
+        opaquePath: `/${opaqueRel}`,
+        epoch,
+        plaintextSize: file.bytes.length,
+        ciphertextSize: ctBytes.length,
+      });
+    }
+
+    const folderPath = `/${prefix}`;
+    const mapObj = {
+      version: GATE_MAP_VERSION,
+      collection: collectionHex,
+      epoch,
+      folder: folderPath,
+      index: Object.prototype.hasOwnProperty.call(mapFiles, "index.html") ? "index.html" : null,
+      files: mapFiles,
+    };
+    const mapBytes = encryptGatedMap(mapObj, {
+      epoch,
+      epochKey,
+      folderPath,
+    });
+    const mapRel = `${prefix}${GATE_MAP_FILENAME}`;
+    newFiles.push({
+      name: GATE_MAP_FILENAME,
+      relPath: mapRel,
+      sitePath: `/${mapRel}`,
+      bytes: mapBytes,
+      size: mapBytes.length,
+      sha256: sha256Hex(mapBytes),
+      contentType: "application/octet-stream",
+    });
+
+    newFiles.sort((a, b) => cmpCodePoint(a.name, b.name));
+    dirNode.files = newFiles;
+    dirNode.dirs = new Map();
+  }
+
+  const ringRes = buildRingFiles({
+    collectionId: collectionHex,
+    epoch,
+    epochKey,
+    holders: Array.isArray(gate.holders) ? gate.holders : [],
+    nowMs,
+    maxEntriesPerShard: gate.maxEntriesPerShard,
+    kem: gate.kem,
+  });
+
+  const ringFileNames = [];
+  for (const rf of ringRes.files) {
+    const entry = {
+      name: rf.name,
+      relPath: rf.name,
+      sitePath: `/${rf.name}`,
+      bytes: rf.bytes,
+      size: rf.bytes.length,
+      sha256: sha256Hex(rf.bytes),
+      contentType: rf.contentType,
+    };
+    const idx = rootTree.files.findIndex((f) => f.name === rf.name);
+    if (idx >= 0) rootTree.files[idx] = entry;
+    else rootTree.files.push(entry);
+    ringFileNames.push(`/${rf.name}`);
+  }
+  rootTree.files.sort((a, b) => cmpCodePoint(a.name, b.name));
+
+  return {
+    collection: collectionHex,
+    paths,
+    epoch,
+    headCommit: computeHeadCommitHex(epochKey),
+    liveTickets: ringRes.liveCount,
+    skippedExpiredTickets: ringRes.skippedExpiredCount,
+    sharded: ringRes.sharded,
+    encryptedFiles,
+    ringFiles: ringFileNames,
+  };
+}
+
+export function buildNamesProfileCommand(name, { rootCid, rootSha256, avatar = null, gate = null }) {
   const cleanName = name || "<your-name>";
   const parts = ["names", "profile", cleanName, "--cid", rootCid];
   if (rootSha256) parts.push("--set", `cid.sha256=${rootSha256}`);
   parts.push("--set", "cid.type=links");
+  if (gate && gate.collection && Array.isArray(gate.paths) && gate.paths.length > 0) {
+    parts.push("--set", "gate=nft");
+    parts.push("--set", `gate.collection=${gate.collection}`);
+    parts.push("--set", `gate.paths=${gate.paths.join(",")}`);
+  }
   if (avatar) parts.push("--avatar", shellQuoteIfNeeded(avatar));
   return parts.join(" ");
 }
@@ -391,6 +567,7 @@ export async function publishSite(
     exclude = [],
     excludeScripts = false,
     replacements = null,
+    gate = null,
     avatar = null,
     now = Date.now(),
     nodeVersion = process.versions.node,
@@ -410,6 +587,7 @@ export async function publishSite(
   const isExcluded = compileExcludeMatcher(exclude);
   const tree = await scanLocalTree(folderPath, "", isExcluded, { excludeScripts });
   applyReplacementsToTree(tree, replacements, { excludeScripts });
+  const gateSummary = applyGateToTree(tree, gate);
   if (tree.files.length === 0 && tree.dirs.size === 0) {
     throw new Error(`Folder is empty: ${folderPath}`);
   }
@@ -599,8 +777,14 @@ export async function publishSite(
           rootCid: "<CID-computed-on-real-publish>",
           rootSha256: "<SHA256-computed-on-real-publish>",
           avatar,
+          gate: gateSummary,
         })
-      : buildNamesProfileCommand(name, { rootCid: rootRes.cid, rootSha256: rootRes.sha256, avatar });
+      : buildNamesProfileCommand(name, {
+          rootCid: rootRes.cid,
+          rootSha256: rootRes.sha256,
+          avatar,
+          gate: gateSummary,
+        });
   const deepLink =
     onChain || isDryRunPlaceholder
       ? null
@@ -627,6 +811,7 @@ export async function publishSite(
     reusedFolders,
     totalFiles,
     totalFolders,
+    gate: gateSummary,
     namesCommand,
     deepLink,
   };

@@ -12,7 +12,7 @@
 import { spawn } from "node:child_process";
 import { mkdir, readdir, readFile, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { dirname, extname, join, resolve } from "node:path";
+import { dirname, extname, isAbsolute, join, relative, resolve } from "node:path";
 import { createInterface } from "node:readline/promises";
 
 import {
@@ -22,6 +22,18 @@ import {
   normalizeName,
   resolveName,
 } from "./derive.mjs";
+import {
+  computeHeadCommitHex,
+  computeHoldersFingerprint,
+  DEFAULT_MAX_EPOCHS,
+  deriveEpochKey,
+  hexToBytes32,
+  loadGateState,
+  loadHoldersFile,
+  loadOrCreateGateSeed,
+  normalizeGatePaths,
+  saveGateState,
+} from "./gate.mjs";
 import { checkSiteAccessibility, formatA11yReport, offerAltFixes } from "./a11y-check.mjs";
 import {
   applyFaviconToSiteFolder,
@@ -82,16 +94,42 @@ export function formatNamesCliCommand(namesBin, args) {
   return [shellQuoteArg(namesBin), ...args.map(shellQuoteArg)].join(" ");
 }
 
-export function buildNamesProfileArgs(name, { rootCid, rootSha256, avatar = null }) {
+export function buildNamesProfileArgs(name, { rootCid, rootSha256, avatar = null, gate = null }) {
   const args = ["profile", name, "--cid", rootCid];
   if (rootSha256) {
     args.push("--set", `cid.sha256=${rootSha256}`);
   }
   args.push("--set", "cid.type=links");
+  if (gate && gate.collection && Array.isArray(gate.paths) && gate.paths.length > 0) {
+    args.push("--set", "gate=nft");
+    args.push("--set", `gate.collection=${gate.collection}`);
+    args.push("--set", `gate.paths=${gate.paths.join(",")}`);
+  }
   if (avatar) {
     args.push("--avatar", avatar);
   }
   return args;
+}
+
+export function buildSetHeadCommitArgs({ collection, epoch, commit, nftProgram = null }) {
+  const args = [
+    "set-head-commit",
+    "--collection",
+    collection,
+    "--epoch",
+    String(epoch),
+    "--commit",
+    commit,
+  ];
+  if (nftProgram) {
+    args.unshift("--program", nftProgram);
+  }
+  return args;
+}
+
+function isPathInsideDir(parentAbs, childAbs) {
+  const rel = relative(parentAbs, childAbs);
+  return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
 }
 
 /**
@@ -255,6 +293,75 @@ export async function loadConfig(configPathOrDir, overrides = {}) {
     lns = { replace, excludeScripts };
   }
 
+  let gate = null;
+  if (parsed.gate !== undefined && parsed.gate !== null) {
+    if (typeof parsed.gate !== "object" || Array.isArray(parsed.gate)) {
+      throw new Error(`${configPath}: "gate" must be an object with "collection" and "paths"`);
+    }
+    let collection;
+    try {
+      collection = hexToBytes32(parsed.gate.collection, "gate.collection").toString("hex");
+    } catch (err) {
+      throw new Error(`${configPath}: ${err.message}`);
+    }
+    let paths;
+    try {
+      paths = normalizeGatePaths(parsed.gate.paths);
+    } catch (err) {
+      throw new Error(`${configPath}: ${err.message}`);
+    }
+    const seedFile =
+      typeof parsed.gate.seedFile === "string" && parsed.gate.seedFile.trim()
+        ? parsed.gate.seedFile.trim()
+        : ".lns-gate-seed";
+    const stateFile =
+      typeof parsed.gate.stateFile === "string" && parsed.gate.stateFile.trim()
+        ? parsed.gate.stateFile.trim()
+        : ".lns-gate-state.json";
+    const holdersFile =
+      typeof parsed.gate.holdersFile === "string" && parsed.gate.holdersFile.trim()
+        ? parsed.gate.holdersFile.trim()
+        : ".lns-gate-holders.json";
+    const seedFileAbs = resolve(repoDir, seedFile);
+    const stateFileAbs = resolve(repoDir, stateFile);
+    const holdersFileAbs = resolve(repoDir, holdersFile);
+    if (isPathInsideDir(folderAbs, seedFileAbs)) {
+      throw new Error(
+        `${configPath}: "gate.seedFile" (${seedFile}) must not be placed inside the published site folder "${folder}"`,
+      );
+    }
+    if (isPathInsideDir(folderAbs, stateFileAbs)) {
+      throw new Error(
+        `${configPath}: "gate.stateFile" (${stateFile}) must not be placed inside the published site folder "${folder}"`,
+      );
+    }
+    const maxEpochs = parsePositiveInt(parsed.gate.maxEpochs, DEFAULT_MAX_EPOCHS);
+    if (maxEpochs > 65536) {
+      throw new Error(`${configPath}: "gate.maxEpochs" cannot exceed 65536`);
+    }
+    const nftProgram =
+      typeof parsed.gate.nftProgram === "string" && parsed.gate.nftProgram.trim()
+        ? parsed.gate.nftProgram.trim()
+        : null;
+    const lezNft =
+      typeof parsed.gate.lezNft === "string" && parsed.gate.lezNft.trim()
+        ? parsed.gate.lezNft.trim()
+        : "lez-nft";
+    gate = {
+      collection,
+      paths,
+      seedFile,
+      seedFileAbs,
+      stateFile,
+      stateFileAbs,
+      holdersFile,
+      holdersFileAbs,
+      maxEpochs,
+      nftProgram,
+      lezNft,
+    };
+  }
+
   return {
     configPath,
     repoDir,
@@ -270,6 +377,7 @@ export async function loadConfig(configPathOrDir, overrides = {}) {
     title,
     icon,
     lns,
+    gate,
     maxFiles: parsePositiveInt(parsed.maxFiles, DEFAULT_MAX_SITE_FILES),
     maxBytes: parsePositiveInt(parsed.maxBytes, DEFAULT_MAX_SITE_BYTES),
     maxFileBytes: parsePositiveInt(parsed.maxFileBytes, DEFAULT_MAX_FILE_BYTES),
@@ -1086,7 +1194,11 @@ export async function singlePublish({
   storage = null,
   runCommand = null,
   runNames = null,
+  runLezNft = null,
   confirm = null,
+  gateHolders = null,
+  gateSeed = null,
+  gateKem = undefined,
   captureOutput = false,
   log = (line) => console.log(line),
   now = () => Date.now(),
@@ -1116,6 +1228,7 @@ export async function singlePublish({
     icon: null,
     favicon: null,
     lnsReplace: null,
+    gate: null,
     lnsUpload: null,
     proof: null,
     https: null,
@@ -1412,6 +1525,68 @@ export async function singlePublish({
     }
 
     const client = storage || new StorageClient(cfg.storage, { fetchImpl });
+    let gatePublishOpts = null;
+    let gateStateToSave = null;
+    let setHeadCommitDisplayCommand = null;
+    let setHeadCommitArgs = null;
+    if (cfg.gate) {
+      const holders =
+        gateHolders !== null
+          ? gateHolders
+          : await loadHoldersFile(cfg.gate.holdersFileAbs);
+      const { seed } =
+        gateSeed !== null
+          ? { seed: hexToBytes32(gateSeed, "gateSeed") }
+          : await loadOrCreateGateSeed(cfg.gate.seedFileAbs, { dryRun });
+      const prevState = await loadGateState(cfg.gate.stateFileAbs);
+      const holdersFingerprint = computeHoldersFingerprint(holders, nowMs);
+      const maxEpochs =
+        prevState &&
+        prevState.collection === cfg.gate.collection &&
+        Number.isInteger(prevState.maxEpochs)
+          ? prevState.maxEpochs
+          : cfg.gate.maxEpochs;
+      let epoch = 1;
+      let epochAdvanced = true;
+      if (prevState && prevState.collection === cfg.gate.collection && Number.isInteger(prevState.epoch)) {
+        if (prevState.holdersFingerprint !== holdersFingerprint) {
+          epoch = prevState.epoch + 1;
+          epochAdvanced = true;
+        } else {
+          epoch = prevState.epoch;
+          epochAdvanced = false;
+        }
+      }
+      const epochKey = deriveEpochKey(cfg.gate.collection, seed, epoch, maxEpochs);
+      const headCommit = computeHeadCommitHex(epochKey);
+      gatePublishOpts = {
+        collection: cfg.gate.collection,
+        paths: cfg.gate.paths,
+        epoch,
+        epochKey,
+        holders,
+        nowMs,
+        kem: gateKem,
+      };
+      setHeadCommitArgs = buildSetHeadCommitArgs({
+        collection: cfg.gate.collection,
+        epoch,
+        commit: headCommit,
+        nftProgram: cfg.gate.nftProgram,
+      });
+      setHeadCommitDisplayCommand = formatNamesCliCommand(cfg.gate.lezNft, setHeadCommitArgs);
+      gateStateToSave = {
+        version: 1,
+        collection: cfg.gate.collection,
+        maxEpochs,
+        epoch,
+        headCommit,
+        holdersFingerprint,
+        epochAdvanced,
+        updatedAt: publishedAt,
+      };
+    }
+
     try {
       const pubRes = await publishSite(cfg.folderAbs, cfg.name, {
         storage: client,
@@ -1424,12 +1599,37 @@ export async function singlePublish({
         exclude: cfg.exclude,
         excludeScripts: cfg.lns.excludeScripts,
         replacements: replacements.size > 0 ? replacements : null,
+        gate: gatePublishOpts,
         avatar: avatarArg,
         now: nowMs,
         nodeVersion,
         cryptoMod,
       });
       steps.lnsUpload = pubRes;
+      if (pubRes.gate) {
+        steps.gate = {
+          ...pubRes.gate,
+          epochAdvanced: gateStateToSave?.epochAdvanced ?? true,
+          setHeadCommitCommand: setHeadCommitDisplayCommand,
+          setHeadCommitArgs,
+        };
+        if (!dryRun && gateStateToSave) {
+          await saveGateState(cfg.gate.stateFileAbs, {
+            version: gateStateToSave.version,
+            collection: gateStateToSave.collection,
+            maxEpochs: gateStateToSave.maxEpochs,
+            epoch: gateStateToSave.epoch,
+            headCommit: gateStateToSave.headCommit,
+            holdersFingerprint: gateStateToSave.holdersFingerprint,
+            updatedAt: gateStateToSave.updatedAt,
+          });
+        }
+        log(
+          `  Gate: encrypted ${pubRes.gate.encryptedFiles.length} file(s) under ${pubRes.gate.paths.join(", ")} ` +
+            `(epoch ${pubRes.gate.epoch}, ${pubRes.gate.liveTickets} live ticket(s), ` +
+            `${pubRes.gate.skippedExpiredTickets} expired skipped, head_commit=${pubRes.gate.headCommit.slice(0, 16)}...)`,
+        );
+      }
       rootCid = pubRes.rootCid;
       rootSha256 = pubRes.rootSha256;
       lnsUnchanged = pubRes.unchanged;
@@ -1472,6 +1672,7 @@ export async function singlePublish({
     rootCid: displayCid,
     rootSha256: displaySha,
     avatar: avatarArg,
+    gate: cfg.gate ? { collection: cfg.gate.collection, paths: cfg.gate.paths } : null,
   });
   const namesDisplayCommand = formatNamesCliCommand(cfg.names, namesArgs);
 
@@ -1635,6 +1836,15 @@ export async function singlePublish({
           typeof currentOnChain.texts.avatar === "string" &&
           currentOnChain.texts.avatar === iconRes.dataUrl,
       );
+    const gateAlreadyMatches =
+      !cfg.gate ||
+      Boolean(
+        currentOnChain &&
+          currentOnChain.texts &&
+          currentOnChain.texts.gate === "nft" &&
+          String(currentOnChain.texts["gate.collection"] || "").toLowerCase() === cfg.gate.collection &&
+          currentOnChain.texts["gate.paths"] === cfg.gate.paths.join(","),
+      );
     const chainAlreadyMatches = Boolean(
       !dryRun &&
         rootCid &&
@@ -1644,7 +1854,8 @@ export async function singlePublish({
         currentOnChain.cidSha256 &&
         currentOnChain.cidSha256.toLowerCase() === rootSha256.toLowerCase() &&
         currentOnChain.cidType === "links" &&
-        avatarAlreadyMatches,
+        avatarAlreadyMatches &&
+        gateAlreadyMatches,
     );
     const dryRunAlreadyMatches = Boolean(
       dryRun &&
@@ -1656,7 +1867,8 @@ export async function singlePublish({
         currentOnChain.cidSha256 &&
         currentOnChain.cidSha256.toLowerCase() === rootSha256.toLowerCase() &&
         currentOnChain.cidType === "links" &&
-        avatarAlreadyMatches,
+        avatarAlreadyMatches &&
+        gateAlreadyMatches,
     );
 
     if (chainAlreadyMatches || dryRunAlreadyMatches) {
@@ -1759,6 +1971,29 @@ export async function singlePublish({
         };
       }
       log("  OK: names CLI succeeded.");
+      if (steps.gate && steps.gate.setHeadCommitCommand) {
+        if (runLezNft) {
+          const headRes = await runLezNft(cfg.gate.lezNft, steps.gate.setHeadCommitArgs, {
+            cwd: cfg.repoDir,
+            env: process.env,
+            capture: captureOutput,
+          });
+          steps.gate.setHeadCommitResult = {
+            code: headRes.code,
+            error: headRes.error || null,
+          };
+          if (headRes.code !== 0) {
+            const detail = headRes.error ? headRes.error : `exit code ${headRes.code}`;
+            log(
+              `  WARN [gate-head-commit]: SetHeadCommit failed (${detail}). Run manually: ${steps.gate.setHeadCommitCommand}`,
+            );
+          } else {
+            log(`  OK: SetHeadCommit updated on chain (epoch ${steps.gate.epoch}).`);
+          }
+        } else {
+          log(`  Gate head commit (run with collection creator key): ${steps.gate.setHeadCommitCommand}`);
+        }
+      }
 
       // Optional origin siteCache invalidation + Cloudflare cache purge for the subdomain gateway
       // (no-op when GATEWAY_ORIGIN_URL / GATEWAY_CF_ZONE / token files are unset)

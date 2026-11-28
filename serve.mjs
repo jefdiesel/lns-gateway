@@ -31,6 +31,7 @@ import {
   sha256Hex,
 } from "./derive.mjs";
 import { FloodBusyError, FloodGuard, LruCache, SingleFlight } from "./flood.mjs";
+import { matchGatedRequestPath, parseGateProfileTexts } from "./gate.mjs";
 import { loadGatewayConfig } from "./gateway-config.mjs";
 import {
   isBinaryDownloadPath,
@@ -629,6 +630,71 @@ function sendNoSitePage(req, res) {
     res.end();
   } else {
     res.end(NO_SITE_PAGE_BYTES);
+  }
+}
+
+/**
+ * Static, zero-JS, CDN-cached "Members only" notice served for paths under `gate.paths`.
+ * The HTTPS gateway never holds keys, runs no page code, and never unlocks gated content.
+ */
+export function buildMembersOnlyPage({ name, gatedPath = "/", abuseUrl = "" }) {
+  const safeName = escapeHtml(name);
+  const cleanGated = String(gatedPath || "/").startsWith("/") ? String(gatedPath || "/") : `/${gatedPath}`;
+  const safeGated = escapeHtml(cleanGated);
+  const lnsUri = `lns://${safeName}${safeGated}`;
+  const reportHref = appendNameToAbuseUrl(abuseUrl, name);
+  const reportPart = reportHref
+    ? ` <a href="${escapeAttr(reportHref)}" rel="noopener noreferrer">Report abuse</a>.`
+    : "";
+  return `<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Members only · lns://${safeName}</title>
+<style>
+:root{--bg:#fbfaf7;--surface:#fff;--ink:#1c2230;--muted:#5a6373;--line:#e2ded5;--accent:#1d5bbf;--code-bg:#eeebe4}
+@media (prefers-color-scheme:dark){:root{--bg:#13151a;--surface:#191c22;--ink:#e4e7ec;--muted:#9aa3b1;--line:#2b3039;--accent:#84b2ff;--code-bg:#222731}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.6 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+main{max-width:600px;margin:0 auto;padding:56px 20px 64px}
+.tag{font:600 13px/1 ui-monospace,"SF Mono",Menlo,Consolas,monospace;letter-spacing:.08em;color:var(--muted);text-transform:uppercase}
+h1{font-size:28px;line-height:1.25;margin:10px 0 12px}
+.card{background:var(--surface);border:1px solid var(--line);border-radius:10px;padding:18px 20px;margin:18px 0}
+code{font:14px ui-monospace,"SF Mono",Menlo,Consolas,monospace;background:var(--code-bg);padding:2px 6px;border-radius:4px}
+a{color:var(--accent);text-underline-offset:3px}
+footer{margin-top:32px;color:var(--muted);font-size:14px;border-top:1px solid var(--line);padding-top:14px}
+</style></head>
+<body><main>
+<p class="tag">Members only</p>
+<h1>Members only</h1>
+<div class="card">
+<p>Open <code>${lnsUri}</code> in the Names Browser.</p>
+<p>This area is encrypted for ticket holders. The HTTPS gateway cannot unlock members-only pages and never holds keys.</p>
+</div>
+<p><a href="/">Back to lns://${safeName}</a></p>
+<footer>Verified static gateway notice (no scripts, no unlock on HTTPS).${reportPart}</footer>
+</main></body></html>
+`;
+}
+
+function sendMembersOnlyPage(req, res, { name, gatedPath, abuseUrl }) {
+  const html = buildMembersOnlyPage({ name, gatedPath, abuseUrl });
+  const body = Buffer.from(html, "utf-8");
+  const etag = `"gate-${sha256Hex(body).slice(0, 24)}"`;
+  applySecurityHeaders(res, { allowIndex: false, csp: GATEWAY_HTTP_CSP, allowCors: false });
+  res.setHeader("Content-Type", "text/html; charset=utf-8");
+  res.setHeader("Cache-Control", CACHE_CONTROL_SHORT);
+  res.setHeader("ETag", etag);
+  if (ifNoneMatchMatches(req.headers?.["if-none-match"], etag)) {
+    res.statusCode = 304;
+    res.end();
+    return;
+  }
+  res.setHeader("Content-Length", String(body.length));
+  res.statusCode = 200;
+  if (req.method === "HEAD") {
+    res.end();
+  } else {
+    res.end(body);
   }
 }
 
@@ -1951,6 +2017,7 @@ export function createGatewayHandler({
 
       // Route 0: raw stored bytes of one blob of the CURRENT tree (`/.lns/raw/<cid>`), for clients that verify
       // every byte themselves (the Names Browser on a phone with no Storage node). Never sanitized or rewritten.
+      // Kept ahead of the gate check so apps can fetch `lns-gate.ring`, `lns-gate.map`, and ciphertext blobs.
       if (rawMatch) {
         const cid = rawMatch[1];
         const index = await getRawIndex(siteEntry, rootState, reqSignal);
@@ -2004,12 +2071,38 @@ export function createGatewayHandler({
         return;
       }
 
+      // Gate check (after raw route): paths under `gate.paths` serve the static, CDN-cached
+      // "Members only" notice on HTTPS (no scripts, no unlock, no keys on the gateway).
+      const gateInfo = parseGateProfileTexts(texts);
+      if (gateInfo.enabled) {
+        const matchedGatePath = matchGatedRequestPath(reqPath, gateInfo.paths);
+        if (matchedGatePath) {
+          sendMembersOnlyPage(req, res, {
+            name,
+            gatedPath: matchedGatePath,
+            abuseUrl: config.abuseUrl,
+          });
+          return;
+        }
+      }
+
       // Route 1: Content-addressed immutable asset (`/_imm/<sha256>/<filename>`)
       const immMatch = IMM_PATH_RE.exec(reqPath);
       if (immMatch) {
         const wantedSha = immMatch[1].toLowerCase();
         const nowMs = now();
         const immEntry = siteEntry.immEntries ? siteEntry.immEntries.get(wantedSha) : null;
+        if (immEntry && gateInfo.enabled) {
+          const matchedImmGate = matchGatedRequestPath(immEntry.sitePath, gateInfo.paths);
+          if (matchedImmGate) {
+            sendMembersOnlyPage(req, res, {
+              name,
+              gatedPath: matchedImmGate,
+              abuseUrl: config.abuseUrl,
+            });
+            return;
+          }
+        }
         // The file name must be exactly the asset's own name: `/_imm/<sha>/<anything>` is not a cache-buster.
         // Return `no-store` on `/_imm/` 404s for valid existing sites so cold-start subfolder asset misses never poison CDN.
         if (!immEntry || nowMs >= immEntry.expiresAt || immMatch[2] !== basename(immEntry.sitePath)) {

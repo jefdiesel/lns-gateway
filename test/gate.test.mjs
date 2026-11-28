@@ -1,0 +1,769 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+import {
+  DEFAULT_CONFIG,
+  deriveFromMaster,
+  deriveName,
+  encodeNameRecord,
+  encodeProfile,
+  recordAddress,
+  seal,
+  sha256Bytes,
+  sha256Hex,
+} from "../derive.mjs";
+import {
+  buildRingFiles,
+  computeHeadCommitHex,
+  decodeRing,
+  decryptGatedFile,
+  decryptGatedMap,
+  deriveEpochKey,
+  deriveOlderEpochKey,
+  encodeRing,
+  encryptGatedFile,
+  encryptGatedMap,
+  GATE_FILE_MAGIC,
+  GATE_MAP_FILENAME,
+  GATE_RING_FILENAME,
+  GATE_RING_MAGIC,
+  generateHolderKeyPair,
+  ML_KEM_768_PK_LEN,
+  normalizeGatePaths,
+  openRingForTicket,
+  parseGateProfileTexts,
+  prevEpochKey,
+  SEALED_WRAP_LEN,
+  tryUnwrapEpochKey,
+  unwrapEpochKey,
+  wrapEpochKey,
+} from "../gate.mjs";
+import { parseLinksList, walkLinksTree } from "../links.mjs";
+import { publishSite } from "../publish.mjs";
+import {
+  CACHE_CONTROL_IMMUTABLE,
+  CACHE_CONTROL_SHORT,
+  createGatewayHandler,
+  RAW_HTTP_CSP,
+} from "../serve.mjs";
+import { loadConfig, singlePublish } from "../single-publish.mjs";
+import { StorageClient } from "../storage.mjs";
+
+const COLLECTION_ID = "aa".repeat(32);
+const TOKEN_ALICE = "11".repeat(32);
+const TOKEN_BOB = "22".repeat(32);
+const TOKEN_HOUSE = "00".repeat(32);
+const SEED_HEX = "55".repeat(32);
+const FAKE_STORAGE_HOST = "fake://storage:18183";
+const FAKE_STORAGE_API = "fake://storage:18183/api/storage/v1";
+const FAKE_RPC_URL = "fake://lez-rpc";
+
+function cleanPage(title, body) {
+  return (
+    `<!doctype html>\n<html lang="en">\n<head>\n<meta charset="utf-8">\n<title>${title}</title>\n` +
+    `<style>body{color:#1c2230;background:#ffffff}@media(prefers-color-scheme:dark){body{color:#e6edf7;background:#0f172a}}</style>\n` +
+    `</head>\n<body>\n${body}\n</body>\n</html>\n`
+  );
+}
+
+function createFakeStorageEnv() {
+  const blobs = new Map();
+  const uploads = [];
+  let seq = 0;
+
+  async function fetchImpl(url, init = {}) {
+    const target = String(url);
+    const method = (init.method || "GET").toUpperCase();
+    if (!target.startsWith(FAKE_STORAGE_API)) {
+      return new Response("not found", { status: 404 });
+    }
+    const route = target.slice(FAKE_STORAGE_API.length);
+    if (route === "/debug/info" && method === "GET") {
+      return new Response(
+        JSON.stringify({ id: "16Uiu2HAmGateTestNode111111111111111111111111", mock: false }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    if (route === "/data" && method === "POST") {
+      const ct = String(init.headers?.["Content-Type"] || "");
+      if (ct.includes(";")) return new Response("bad ct", { status: 422 });
+      const bytes = Buffer.from(init.body);
+      const sha256 = sha256Hex(bytes);
+      seq += 1;
+      const cid = `z4W2jGate${String(seq).padStart(4, "0")}${sha256.slice(0, 19)}`;
+      blobs.set(cid, { bytes, contentType: ct });
+      uploads.push({ cid, contentType: ct, size: bytes.length, sha256 });
+      return new Response(cid, { status: 200, headers: { "Content-Type": "text/plain" } });
+    }
+    const dm = route.match(/^\/data\/([A-Za-z0-9]+)(?:\/network\/stream)?$/);
+    if (dm && method === "GET") {
+      const item = blobs.get(dm[1]);
+      if (!item) return new Response("not found", { status: 404 });
+      return new Response(item.bytes, {
+        status: 200,
+        headers: { "Content-Type": item.contentType, "Content-Length": String(item.bytes.length) },
+      });
+    }
+    return new Response("not found", { status: 404 });
+  }
+
+  return { blobs, uploads, fetchImpl };
+}
+
+async function invokeGateway(gateway, { method = "GET", host, path = "/", headers = {} }) {
+  const reqHeaders = {};
+  for (const [k, v] of Object.entries(headers)) reqHeaders[k.toLowerCase()] = v;
+  if (host !== undefined) reqHeaders.host = host;
+  const req = { method, url: path, headers: reqHeaders };
+
+  const resHeaders = {};
+  const chunks = [];
+  let resolveDone;
+  const done = new Promise((r) => {
+    resolveDone = r;
+  });
+  const res = {
+    statusCode: 200,
+    headersSent: false,
+    setHeader(k, v) {
+      resHeaders[String(k).toLowerCase()] = v;
+    },
+    getHeader(k) {
+      return resHeaders[String(k).toLowerCase()];
+    },
+    removeHeader(k) {
+      delete resHeaders[String(k).toLowerCase()];
+    },
+    end(chunk) {
+      if (chunk !== undefined && chunk !== null) {
+        chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+      }
+      this.headersSent = true;
+      resolveDone();
+    },
+  };
+  await gateway.handleRequest(req, res);
+  await done;
+  const body = Buffer.concat(chunks);
+  return { status: res.statusCode, headers: resHeaders, body, text: body.toString("utf-8") };
+}
+
+// ---------------------------------------------------------------------------
+// 1. Crypto round trips, backward epoch hash chain, and wrong-key refusal
+// ---------------------------------------------------------------------------
+
+test("encrypt/decrypt round trip for files, map, ML-KEM-768 wrap, and LNSR1 ring", () => {
+  const aliceKeys = generateHolderKeyPair();
+  const bobKeys = generateHolderKeyPair();
+  assert.equal(aliceKeys.publicKey.length, ML_KEM_768_PK_LEN);
+
+  const seed = Buffer.from(SEED_HEX, "hex");
+  const k1 = deriveEpochKey(COLLECTION_ID, seed, 1, 64);
+  const k2 = deriveEpochKey(COLLECTION_ID, seed, 2, 64);
+  const k3 = deriveEpochKey(COLLECTION_ID, seed, 3, 64);
+
+  // Backward chain invariant: prev(K(e)) == K(e-1)
+  assert.deepEqual(prevEpochKey(k3), k2);
+  assert.deepEqual(prevEpochKey(k2), k1);
+  assert.deepEqual(deriveOlderEpochKey(k3, 3, 1), k1);
+  assert.deepEqual(deriveOlderEpochKey(k3, 3, 2), k2);
+  assert.equal(deriveOlderEpochKey(k1, 1, 2), null, "older key cannot derive newer epoch");
+
+  // File encrypt/decrypt round trip (with LNSG1 header)
+  const plainHtml = Buffer.from(cleanPage("Secret", "<h1>Members Issue #1</h1>"), "utf-8");
+  const ctFile = encryptGatedFile(plainHtml, {
+    epoch: 1,
+    epochKey: k1,
+    sitePath: "/members/issue-1.html",
+  });
+  assert.deepEqual(ctFile.subarray(0, 5), GATE_FILE_MAGIC);
+  assert.equal(ctFile.readUInt32LE(5), 1);
+  assert.equal(ctFile.includes(Buffer.from("Members Issue #1")), false);
+
+  // Exact epoch key decrypts
+  const dec1 = decryptGatedFile(ctFile, { epochKey: k1, heldEpoch: 1, sitePath: "/members/issue-1.html" });
+  assert.equal(dec1.epoch, 1);
+  assert.deepEqual(dec1.plaintext, plainHtml);
+
+  // Newer epoch key (K(3)) also decrypts epoch 1 file via backward derivation
+  const decFromNewer = decryptGatedFile(ctFile, {
+    epochKey: k3,
+    heldEpoch: 3,
+    sitePath: "/members/issue-1.html",
+  });
+  assert.deepEqual(decFromNewer.plaintext, plainHtml);
+
+  // Map encrypt/decrypt round trip
+  const mapObj = {
+    version: 1,
+    collection: COLLECTION_ID,
+    epoch: 2,
+    folder: "/members/",
+    index: "index.html",
+    files: { "issue-1.html": { opaque: "g-deadbeef00112233.bin", epoch: 1 } },
+  };
+  const ctMap = encryptGatedMap(mapObj, { epoch: 2, epochKey: k2, folderPath: "/members/" });
+  const decMap = decryptGatedMap(ctMap, { epochKey: k3, heldEpoch: 3, folderPath: "/members/" });
+  assert.equal(decMap.epoch, 2);
+  assert.deepEqual(decMap.map, mapObj);
+
+  // Single sealed wrap (NftRecord.sealed format) round trip
+  const wrapped = wrapEpochKey(k2, aliceKeys.publicKey, { tokenId: TOKEN_ALICE, epoch: 2 });
+  assert.equal(wrapped.sealed.length, SEALED_WRAP_LEN);
+  const unwrapped = unwrapEpochKey(wrapped.sealed, aliceKeys.privateKey, { tokenId: TOKEN_ALICE });
+  assert.equal(unwrapped.epoch, 2);
+  assert.deepEqual(unwrapped.key, k2);
+
+  // Ring encode/decode + expired ticket exclusion
+  const nowMs = 1_000_000;
+  const ringRes = encodeRing({
+    collectionId: COLLECTION_ID,
+    epoch: 2,
+    epochKey: k2,
+    nowMs,
+    holders: [
+      { tokenId: TOKEN_ALICE, serial: 1, holderKey: aliceKeys.publicKey, expires: nowMs + 60_000 },
+      { tokenId: TOKEN_BOB, serial: 2, holderKey: bobKeys.publicKey, expires: nowMs - 1 }, // expired!
+    ],
+  });
+  assert.deepEqual(ringRes.bytes.subarray(0, 5), GATE_RING_MAGIC);
+  assert.equal(ringRes.liveCount, 1);
+  assert.equal(ringRes.skippedExpiredCount, 1);
+  assert.equal(ringRes.headCommit, computeHeadCommitHex(k2));
+
+  const decodedRing = decodeRing(ringRes.bytes);
+  assert.equal(decodedRing.count, 1);
+  assert.equal(decodedRing.findEntry(TOKEN_BOB), null, "expired ticket has no ring entry");
+
+  const opened = openRingForTicket(ringRes.bytes, TOKEN_ALICE, aliceKeys.privateKey);
+  assert.ok(opened);
+  assert.equal(opened.epoch, 2);
+  assert.deepEqual(opened.key, k2);
+  assert.equal(opened.headCommit, computeHeadCommitHex(k2));
+});
+
+test("wrong keys, wrong paths, wrong tokenId AAD, future epochs, and tampered ciphertexts are refused", () => {
+  const aliceKeys = generateHolderKeyPair();
+  const bobKeys = generateHolderKeyPair();
+  const seed = Buffer.from(SEED_HEX, "hex");
+  const k1 = deriveEpochKey(COLLECTION_ID, seed, 1, 32);
+  const k2 = deriveEpochKey(COLLECTION_ID, seed, 2, 32);
+  const wrongKey = Buffer.alloc(32, 0x99);
+
+  const ctFile = encryptGatedFile(Buffer.from("top secret"), {
+    epoch: 2,
+    epochKey: k2,
+    sitePath: "/members/secret.txt",
+  });
+
+  // Wrong epoch key refused
+  assert.throws(() =>
+    decryptGatedFile(ctFile, { epochKey: wrongKey, heldEpoch: 2, sitePath: "/members/secret.txt" }),
+  );
+  // Older epoch key cannot open newer epoch file
+  assert.throws(
+    () => decryptGatedFile(ctFile, { epochKey: k1, heldEpoch: 1, sitePath: "/members/secret.txt" }),
+    /too old/i,
+  );
+  // Wrong sitePath AAD refused (cannot swap ciphertext across paths)
+  assert.throws(() =>
+    decryptGatedFile(ctFile, { epochKey: k2, heldEpoch: 2, sitePath: "/members/other.txt" }),
+  );
+  // Tampered ciphertext byte refused
+  const tampered = Buffer.from(ctFile);
+  tampered[tampered.length - 1] ^= 0xff;
+  assert.throws(() =>
+    decryptGatedFile(tampered, { epochKey: k2, heldEpoch: 2, sitePath: "/members/secret.txt" }),
+  );
+
+  // Wrong ML-KEM private key refused
+  const wrapped = wrapEpochKey(k2, aliceKeys.publicKey, { tokenId: TOKEN_ALICE, epoch: 2 });
+  assert.throws(() => unwrapEpochKey(wrapped.sealed, bobKeys.privateKey, { tokenId: TOKEN_ALICE }));
+  assert.equal(tryUnwrapEpochKey(wrapped.sealed, bobKeys.privateKey, { tokenId: TOKEN_ALICE }), null);
+
+  // Wrong tokenId AAD refused (wrap cannot be transplanted to another token)
+  assert.throws(() => unwrapEpochKey(wrapped.sealed, aliceKeys.privateKey, { tokenId: TOKEN_BOB }));
+
+  // Ring opened with wrong holder private key refused
+  const ring = encodeRing({
+    collectionId: COLLECTION_ID,
+    epoch: 2,
+    epochKey: k2,
+    holders: [{ tokenId: TOKEN_ALICE, serial: 1, holderKey: aliceKeys.publicKey, expires: null }],
+  });
+  assert.throws(() => openRingForTicket(ring.bytes, TOKEN_ALICE, bobKeys.privateKey));
+
+  // Ring sharding kicks in cleanly above maxEntriesPerShard
+  const sharded = buildRingFiles({
+    collectionId: COLLECTION_ID,
+    epoch: 2,
+    epochKey: k2,
+    maxEntriesPerShard: 1,
+    holders: [
+      { tokenId: TOKEN_ALICE, serial: 1, holderKey: aliceKeys.publicKey, expires: null },
+      { tokenId: TOKEN_BOB, serial: 2, holderKey: bobKeys.publicKey, expires: null },
+    ],
+  });
+  assert.equal(sharded.sharded, true);
+  assert.deepEqual(
+    sharded.files.map((f) => f.name),
+    [GATE_RING_FILENAME, `${GATE_RING_FILENAME}.0`, `${GATE_RING_FILENAME}.1`],
+  );
+});
+
+// ---------------------------------------------------------------------------
+// 2. `publishSite` + `singlePublish` gated fixtures (public untouched, a11y on plaintext!)
+// ---------------------------------------------------------------------------
+
+test("publishSite encrypts gated folders, leaves public files untouched, and supports full ticket unlock", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "lns-gate-pub-"));
+  try {
+    await mkdir(join(dir, "assets"), { recursive: true });
+    await mkdir(join(dir, "members", "2026"), { recursive: true });
+
+    const publicIndex = cleanPage("Alice Home", "<h1>Welcome to Alice</h1><p>Public page.</p>");
+    const publicCss = "body { font-family: sans-serif; }\n";
+    const memberIndex = cleanPage("Members Home", "<h1>Members Lounge</h1><p>Exclusive member dispatch.</p>");
+    const memberPost = cleanPage("Issue 1", "<h1>Issue 1</h1><p>Hidden nested dispatch.</p>");
+
+    await writeFile(join(dir, "index.html"), publicIndex, "utf-8");
+    await writeFile(join(dir, "assets", "site.css"), publicCss, "utf-8");
+    await writeFile(join(dir, "members", "index.html"), memberIndex, "utf-8");
+    await writeFile(join(dir, "members", "2026", "issue-1.html"), memberPost, "utf-8");
+
+    const aliceKeys = generateHolderKeyPair();
+    const expiredBobKeys = generateHolderKeyPair();
+    const houseKeys = generateHolderKeyPair();
+    const seed = Buffer.from(SEED_HEX, "hex");
+    const epoch1Key = deriveEpochKey(COLLECTION_ID, seed, 1, 64);
+    const nowMs = 2_000_000;
+
+    const fake = createFakeStorageEnv();
+    const storage = new StorageClient(FAKE_STORAGE_API, { fetchImpl: fake.fetchImpl });
+
+    const res = await publishSite(dir, "alice", {
+      storage,
+      noDiff: true,
+      gate: {
+        collection: COLLECTION_ID,
+        paths: ["members/"],
+        epoch: 1,
+        epochKey: epoch1Key,
+        nowMs,
+        holders: [
+          { tokenId: TOKEN_HOUSE, serial: 0, holderKey: houseKeys.publicKey, expires: null },
+          { tokenId: TOKEN_ALICE, serial: 1, holderKey: aliceKeys.publicKey, expires: nowMs + 86_400_000 },
+          { tokenId: TOKEN_BOB, serial: 2, holderKey: expiredBobKeys.publicKey, expires: nowMs - 1000 },
+        ],
+      },
+    });
+
+    assert.ok(res.gate);
+    assert.equal(res.gate.epoch, 1);
+    assert.equal(res.gate.liveTickets, 2);
+    assert.equal(res.gate.skippedExpiredTickets, 1);
+    assert.equal(res.gate.encryptedFiles.length, 2);
+    assert.match(res.namesCommand, /--set gate=nft/);
+    assert.match(res.namesCommand, new RegExp(`--set gate\\.collection=${COLLECTION_ID}`));
+    assert.match(res.namesCommand, /--set gate\.paths=members\//);
+
+    // No uploaded blob contains member plaintext or real member filenames!
+    for (const [, blob] of fake.blobs) {
+      assert.equal(blob.bytes.includes(Buffer.from("Exclusive member dispatch")), false);
+      assert.equal(blob.bytes.includes(Buffer.from("Hidden nested dispatch")), false);
+      assert.equal(blob.bytes.includes(Buffer.from("issue-1.html")), false);
+    }
+
+    // Walk published `lns-links/1` tree: every folder list (including `members/`) is plain parseable `lns-links/1`!
+    const rootList = parseLinksList(res.rootText);
+    assert.equal(rootList.ok, true);
+    const walked = await walkLinksTree(rootList, async (cid) => {
+      const item = fake.blobs.get(cid);
+      assert.ok(item);
+      return { list: parseLinksList(item.bytes.toString("utf-8")), sha256: sha256Hex(item.bytes) };
+    });
+
+    // Public files are completely untouched!
+    const pubIndexEntry = walked.files.get("/index.html");
+    const pubCssEntry = walked.files.get("/assets/site.css");
+    assert.ok(pubIndexEntry && pubCssEntry);
+    assert.equal(fake.blobs.get(pubIndexEntry.cid).bytes.toString("utf-8"), publicIndex);
+    assert.equal(fake.blobs.get(pubCssEntry.cid).bytes.toString("utf-8"), publicCss);
+
+    // Root contains `lns-gate.ring`, and `members/` contains `lns-gate.map` + opaque `.bin` blobs only.
+    const ringEntry = walked.files.get(`/${GATE_RING_FILENAME}`);
+    const mapEntry = walked.files.get(`/members/${GATE_MAP_FILENAME}`);
+    assert.ok(ringEntry, "lns-gate.ring published at root");
+    assert.ok(mapEntry, "members/lns-gate.map published inside members/");
+
+    // Alice opens ring -> decrypts map -> decrypts both member pages!
+    const opened = openRingForTicket(fake.blobs.get(ringEntry.cid).bytes, TOKEN_ALICE, aliceKeys.privateKey);
+    assert.ok(opened);
+    const { map } = decryptGatedMap(fake.blobs.get(mapEntry.cid).bytes, {
+      epochKey: opened.key,
+      heldEpoch: opened.epoch,
+      folderPath: "/members/",
+    });
+    assert.equal(map.index, "index.html");
+    assert.ok(map.files["index.html"] && map.files["2026/issue-1.html"]);
+
+    const idxOpaque = walked.files.get(`/members/${map.files["index.html"].opaque}`);
+    const postOpaque = walked.files.get(`/members/${map.files["2026/issue-1.html"].opaque}`);
+    assert.ok(idxOpaque && postOpaque);
+
+    const decIdx = decryptGatedFile(fake.blobs.get(idxOpaque.cid).bytes, {
+      epochKey: opened.key,
+      heldEpoch: opened.epoch,
+      sitePath: "/members/index.html",
+    });
+    const decPost = decryptGatedFile(fake.blobs.get(postOpaque.cid).bytes, {
+      epochKey: opened.key,
+      heldEpoch: opened.epoch,
+      sitePath: "/members/2026/issue-1.html",
+    });
+    assert.equal(decIdx.plaintext.toString("utf-8"), memberIndex);
+    assert.equal(decPost.plaintext.toString("utf-8"), memberPost);
+
+    // Expired Bob has no entry in the ring
+    assert.equal(
+      openRingForTicket(fake.blobs.get(ringEntry.cid).bytes, TOKEN_BOB, expiredBobKeys.privateKey),
+      null,
+    );
+
+    // Plaintext on disk was never modified
+    assert.equal(await readFile(join(dir, "members", "index.html"), "utf-8"), memberIndex);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("singlePublish runs a11y checks on gated plaintext BEFORE encryption and advances epochs on holder expiry", async () => {
+  const workDir = await mkdtemp(join(tmpdir(), "lns-gate-sp-"));
+  try {
+    const realWork = await realpath(workDir);
+    const repoDir = join(realWork, "repo");
+    const siteDir = join(repoDir, "site");
+    const binDir = join(realWork, "bin");
+    await mkdir(join(siteDir, "members"), { recursive: true });
+    await mkdir(binDir, { recursive: true });
+
+    // Clean public index, but gated `/members/index.html` has a11y errors (no <html lang>, missing img alt, low contrast)
+    await writeFile(join(siteDir, "index.html"), cleanPage("Alice", "<h1>Public Home</h1>"), "utf-8");
+    await writeFile(
+      join(siteDir, "members", "index.html"),
+      '<!doctype html><html><head><title>VIP</title></head><body><h1>VIP</h1><p style="color:#aaa;background:#fff">Hard to read</p><img src="chart.png"></body></html>\n',
+      "utf-8",
+    );
+
+    const holdersFile = join(repoDir, ".lns-gate-holders.json");
+    const aliceKeys = generateHolderKeyPair();
+    const bobKeys = generateHolderKeyPair();
+    await writeFile(
+      holdersFile,
+      JSON.stringify([
+        { tokenId: TOKEN_ALICE, serial: 1, holderKey: aliceKeys.publicKey.toString("hex"), expires: 5_000_000 },
+        { tokenId: TOKEN_BOB, serial: 2, holderKey: bobKeys.publicKey.toString("hex"), expires: 2_000_000 },
+      ]),
+      "utf-8",
+    );
+
+    const cfgPath = join(repoDir, "lns.json");
+    await writeFile(
+      cfgPath,
+      JSON.stringify(
+        {
+          name: "alice",
+          folder: "site",
+          storage: FAKE_STORAGE_HOST,
+          rpc: FAKE_RPC_URL,
+          gate: {
+            collection: COLLECTION_ID,
+            paths: ["members/"],
+            seedFile: ".lns-gate-seed",
+            stateFile: ".lns-gate-state.json",
+            holdersFile: ".lns-gate-holders.json",
+            maxEpochs: 64,
+          },
+        },
+        null,
+        2,
+      ),
+      "utf-8",
+    );
+
+    // Safety check: seedFile inside site/ is refused by loadConfig
+    const badCfgPath = join(repoDir, "bad-lns.json");
+    await writeFile(
+      badCfgPath,
+      JSON.stringify({
+        name: "alice",
+        folder: "site",
+        gate: { collection: COLLECTION_ID, paths: ["members/"], seedFile: "site/seed.hex" },
+      }),
+      "utf-8",
+    );
+    await assert.rejects(() => loadConfig(badCfgPath), /must not be placed inside the published site folder/i);
+
+    const fake = createFakeStorageEnv();
+    const chainAccounts = new Map();
+    const fetchImpl = async (url, init = {}) => {
+      if (String(url) === FAKE_RPC_URL) {
+        const body = JSON.parse(init.body || "{}");
+        const { account_id, program_account_id } = body.params[0];
+        const stateBytes = chainAccounts.get(account_id);
+        const result = stateBytes
+          ? { data: { actor_states: { [program_account_id]: Array.from(stateBytes) } } }
+          : null;
+        return new Response(JSON.stringify({ jsonrpc: "2.0", id: body.id, result }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      return fake.fetchImpl(url, init);
+    };
+
+    const recordedNamesArgs = [];
+    const runNames = async (_bin, args) => {
+      recordedNamesArgs.push(args);
+      const texts = {};
+      for (let i = 2; i < args.length; i += 1) {
+        if (args[i] === "--cid") texts.cid = args[++i];
+        else if (args[i] === "--set") {
+          const kv = args[++i];
+          const eq = kv.indexOf("=");
+          texts[kv.slice(0, eq)] = kv.slice(eq + 1);
+        }
+      }
+      const { id, key } = await deriveName("alice");
+      const addr = recordAddress(DEFAULT_CONFIG.registry, id);
+      chainAccounts.set(addr, encodeNameRecord({ version: 6, sealed: seal(key, encodeProfile({ name: "alice", texts }), "record") }));
+      return { code: 0, signal: null, stdout: "", stderr: "", error: null };
+    };
+
+    const recordedHeadCommits = [];
+    const runLezNft = async (_bin, args) => {
+      recordedHeadCommits.push(args);
+      return { code: 0, signal: null, stdout: "", stderr: "", error: null };
+    };
+
+    // 1. `--strict` MUST fail Step 1 because a11y checks run on gated plaintext BEFORE encryption!
+    const blocked = await singlePublish({
+      configPath: cfgPath,
+      cwd: repoDir,
+      lnsOnly: true,
+      yes: true,
+      strict: true,
+      fetchImpl,
+      runNames,
+      runLezNft,
+      now: () => 1_000_000,
+      log: () => {},
+    });
+    assert.equal(blocked.ok, false);
+    assert.equal(blocked.failedStep, "check");
+    assert.ok(blocked.steps.a11y.errors >= 3, "caught lang, contrast, and alt errors on gated plaintext");
+    assert.equal(fake.uploads.length, 0, "nothing encrypted or uploaded when a11y fails");
+
+    // 2. Fix gated plaintext a11y issues -> publish succeeds at epoch 1 with 2 live tickets!
+    await writeFile(
+      join(siteDir, "members", "index.html"),
+      cleanPage("VIP", "<h1>Members Dispatch</h1><p>Accessible members-only article.</p>"),
+      "utf-8",
+    );
+    const pub1 = await singlePublish({
+      configPath: cfgPath,
+      cwd: repoDir,
+      lnsOnly: true,
+      yes: true,
+      strict: true,
+      fetchImpl,
+      runNames,
+      runLezNft,
+      now: () => 1_000_000,
+      log: () => {},
+    });
+    assert.equal(pub1.ok, true, pub1.message);
+    assert.equal(pub1.steps.a11y.errors, 0);
+    assert.equal(pub1.steps.gate.epoch, 1);
+    assert.equal(pub1.steps.gate.liveTickets, 2);
+    assert.equal(recordedHeadCommits.length, 1);
+    assert.ok(recordedNamesArgs[0].includes("gate=nft"));
+    assert.ok(recordedNamesArgs[0].includes(`gate.collection=${COLLECTION_ID}`));
+    assert.ok(recordedNamesArgs[0].includes("gate.paths=members/"));
+
+    // 3. Re-publish after Bob's ticket expires (now = 3_000_000 > 2_000_000) -> epoch advances to 2!
+    const pub2 = await singlePublish({
+      configPath: cfgPath,
+      cwd: repoDir,
+      lnsOnly: true,
+      yes: true,
+      strict: true,
+      fetchImpl,
+      runNames,
+      runLezNft,
+      now: () => 3_000_000,
+      log: () => {},
+    });
+    assert.equal(pub2.ok, true, pub2.message);
+    assert.equal(pub2.steps.gate.epoch, 2, "epoch advanced when Bob expired");
+    assert.equal(pub2.steps.gate.liveTickets, 1);
+    assert.equal(pub2.steps.gate.skippedExpiredTickets, 1);
+    assert.equal(recordedHeadCommits.length, 2);
+  } finally {
+    await rm(workDir, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 3. HTTPS gateway (`serve.mjs`): members-only notice on gated paths, raw route intact
+// ---------------------------------------------------------------------------
+
+test("gateway serves static CDN-cached members-only notice for gated paths and keeps raw route + public pages working", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "lns-gate-gw-"));
+  try {
+    await mkdir(join(dir, "members"), { recursive: true });
+    const publicHtml = cleanPage("Alice", "<h1>Public Front Page</h1><p>Open to everyone.</p>");
+    const memberHtml = cleanPage("Members", "<h1>Members Secret</h1><p>Private essay.</p>");
+    await writeFile(join(dir, "index.html"), publicHtml, "utf-8");
+    await writeFile(join(dir, "members", "index.html"), memberHtml, "utf-8");
+
+    const aliceKeys = generateHolderKeyPair();
+    const epoch1Key = deriveEpochKey(COLLECTION_ID, Buffer.from(SEED_HEX, "hex"), 1, 64);
+
+    const fake = createFakeStorageEnv();
+    const storage = new StorageClient(FAKE_STORAGE_API, { fetchImpl: fake.fetchImpl });
+    const pub = await publishSite(dir, "alice", {
+      storage,
+      noDiff: true,
+      gate: {
+        collection: COLLECTION_ID,
+        paths: ["members/"],
+        epoch: 1,
+        epochKey: epoch1Key,
+        holders: [{ tokenId: TOKEN_ALICE, serial: 1, holderKey: aliceKeys.publicKey, expires: null }],
+      },
+    });
+
+    const fastDerive = (name) => deriveFromMaster(sha256Bytes(Buffer.from(`gw-test:${name}`, "utf-8")));
+    const accounts = new Map();
+    const { id, key } = fastDerive("alice");
+    const addr = recordAddress(DEFAULT_CONFIG.registry, id);
+    const profileBytes = encodeProfile({
+      name: "alice",
+      texts: {
+        cid: pub.rootCid,
+        "cid.sha256": pub.rootSha256,
+        "cid.type": "links",
+        gate: "nft",
+        "gate.collection": COLLECTION_ID,
+        "gate.paths": "members/",
+      },
+    });
+    accounts.set(addr, encodeNameRecord({ version: 6, sealed: seal(key, profileBytes, "record") }));
+
+    const fetchImpl = async (url, init = {}) => {
+      if (String(url) === FAKE_RPC_URL) {
+        const body = JSON.parse(init.body || "{}");
+        const { account_id, program_account_id } = body.params[0];
+        const stateBytes = accounts.get(account_id);
+        const result = stateBytes
+          ? { data: { actor_states: { [program_account_id]: Array.from(stateBytes) } } }
+          : null;
+        return new Response(JSON.stringify({ jsonrpc: "2.0", id: body.id, result }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      return fake.fetchImpl(url, init);
+    };
+
+    const gateway = createGatewayHandler({
+      configOverrides: {
+        domain: "nameswallet.app",
+        sequencer: FAKE_RPC_URL,
+        storageApi: FAKE_STORAGE_API,
+      },
+      fetchImpl,
+      deriveFn: fastDerive,
+    });
+
+    // 1. Public page `/` serves normally
+    const home = await invokeGateway(gateway, { host: "alice.nameswallet.app", path: "/" });
+    assert.equal(home.status, 200);
+    assert.match(home.text, /Public Front Page/);
+
+    // 2. Every path under `gate.paths` serves the fixed, CDN-cached members-only notice (no unlock on HTTPS!)
+    for (const p of ["/members", "/members/", "/members/index.html", "/members/lns-gate.map"]) {
+      const res = await invokeGateway(gateway, { host: "alice.nameswallet.app", path: p });
+      assert.equal(res.status, 200, p);
+      assert.equal(res.headers["cache-control"], CACHE_CONTROL_SHORT);
+      assert.match(res.headers["content-security-policy"], /script-src 'none'/);
+      assert.match(res.text, /Members only/);
+      assert.match(res.text, /Open <code>lns:\/\/alice\/members\/<\/code> in the Names Browser\./);
+      assert.equal(res.text.includes("Private essay"), false);
+      assert.equal(res.text.includes("LNSG1"), false);
+    }
+
+    // 3. Raw route (`/.lns/raw/<cid>`) STILL serves ring, plain folder list, map, and ciphertext blobs to apps!
+    const rootList = parseLinksList(pub.rootText);
+    const ringCid = rootList.byName[GATE_RING_FILENAME].cid;
+    const membersDirCid = rootList.byName["members"].cid;
+
+    const rawRing = await invokeGateway(gateway, {
+      host: "alice.nameswallet.app",
+      path: `/.lns/raw/${ringCid}`,
+    });
+    assert.equal(rawRing.status, 200);
+    assert.equal(rawRing.headers["cache-control"], CACHE_CONTROL_IMMUTABLE);
+    assert.equal(rawRing.headers["content-security-policy"], RAW_HTTP_CSP);
+    assert.equal(rawRing.headers["x-lns-sha256"], rootList.byName[GATE_RING_FILENAME].sha256);
+
+    const rawMembersList = await invokeGateway(gateway, {
+      host: "alice.nameswallet.app",
+      path: `/.lns/raw/${membersDirCid}`,
+    });
+    assert.equal(rawMembersList.status, 200);
+    const membersList = parseLinksList(rawMembersList.text);
+    assert.equal(membersList.ok, true);
+
+    const rawMap = await invokeGateway(gateway, {
+      host: "alice.nameswallet.app",
+      path: `/.lns/raw/${membersList.byName[GATE_MAP_FILENAME].cid}`,
+    });
+    assert.equal(rawMap.status, 200);
+
+    // End-to-end phone/browser unlock using ONLY bytes fetched from `/.lns/raw/<cid>`!
+    const opened = openRingForTicket(rawRing.body, TOKEN_ALICE, aliceKeys.privateKey);
+    assert.ok(opened);
+    const { map } = decryptGatedMap(rawMap.body, {
+      epochKey: opened.key,
+      heldEpoch: opened.epoch,
+      folderPath: "/members/",
+    });
+    const opaqueCid = membersList.byName[map.files["index.html"].opaque].cid;
+    const rawCiphertext = await invokeGateway(gateway, {
+      host: "alice.nameswallet.app",
+      path: `/.lns/raw/${opaqueCid}`,
+    });
+    assert.equal(rawCiphertext.status, 200);
+    const dec = decryptGatedFile(rawCiphertext.body, {
+      epochKey: opened.key,
+      heldEpoch: opened.epoch,
+      sitePath: "/members/index.html",
+    });
+    assert.equal(dec.plaintext.toString("utf-8"), memberHtml);
+
+    // 4. `parseGateProfileTexts` helper sanity
+    assert.deepEqual(parseGateProfileTexts({ gate: "nft", "gate.collection": COLLECTION_ID, "gate.paths": "members/" }), {
+      enabled: true,
+      collection: COLLECTION_ID,
+      paths: ["members/"],
+    });
+    assert.deepEqual(normalizeGatePaths(["/members", "vip/"]), ["members/", "vip/"]);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
