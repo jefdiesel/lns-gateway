@@ -24,8 +24,8 @@ All settings are validated by `lns-gateway/gateway-config.mjs`:
 | `GATEWAY_HOST` | `127.0.0.1` | Local bind address for `serve.mjs`. Keep on loopback behind `cloudflared`. |
 | `GATEWAY_PORT` | `8787` | Local HTTP listen port. |
 | `LOGOS_STORAGE_API` | *(none)* | Logos Storage REST API URL (`http://127.0.0.1:18183` or `.../api/storage/v1`). |
-| `LNS_SEQUENCER_URL` | `https://lez.nameswallet.app/` | LEZ 0.4 sequencer JSON-RPC endpoint. |
-| `LNS_REGISTRY` | `6Yxj5k8AiuBSuMAYVQFGrYKjJGUSSaWWgoB9D9XXN3gA` | LNS registry program account ID. |
+| `LNS_SEQUENCER_URL` | `https://testnet.lez.logos.co/` | LEZ 0.4 sequencer JSON-RPC endpoint. |
+| `LNS_REGISTRY` | `7UDc3BkLYFtZnzrztiui4zZidXAcGYg1LVGbk3xqTB3U` | LNS registry program account ID. |
 | `GATEWAY_ABUSE_URL` | `https://<GATEWAY_DOMAIN>/abuse` | Abuse report URL shown in the top banner and error pages. |
 | `GATEWAY_MAX_INLINE` | `10485760` (10 MiB) | Max size for inline HTML/CSS/SVG/image/font assets. |
 | `GATEWAY_MAX_DOWNLOAD` | `26214400` (25 MiB) | Max size for downloadable binaries (`.lgx`, `.zip`, `.pdf`, `.wasm`, etc.) and for audio/video (`.mp4`, `.webm`, `.mp3`, `.ogg`, `.wav`). |

@@ -15,6 +15,7 @@ import {
   decodePage,
   decodePageContent,
   decodeProfile,
+  decodeSubnameRecord,
   DEFAULT_CONFIG,
   DERIVE_PARAMS,
   DERIVE_SALT,
@@ -24,6 +25,7 @@ import {
   encodePage,
   encodePageContent,
   encodeProfile,
+  encodeSubnameRecord,
   GRACE_MS,
   ID_DOMAIN,
   KEY_DOMAIN,
@@ -36,11 +38,20 @@ import {
   parseLnsUrl,
   PDA_PREFIX,
   PDA_PREFIX_TEXT,
+  PRICE_TIER_5,
+  PRICE_TIER_6_7,
+  PRICE_TIER_8_PLUS,
+  priceTierForLen,
   PROFILE_BLOCK,
   recordAddress,
+  resolveName,
   seal,
   sha256Hex,
+  SUBNAME_SEED_DOMAIN,
+  SUBPAGE_SEED_DOMAIN,
   TAG_LENGTH,
+  TIER_DOMAIN,
+  tieredId,
 } from "../derive.mjs";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -93,6 +104,9 @@ test("derive.mjs constants match lns-browser/src/lns.js verbatim (without import
   assert.ok(lnsSource.includes(`KEY_DOMAIN = "${KEY_DOMAIN}"`));
   assert.ok(lnsSource.includes(`NAME_SEED_DOMAIN = "${NAME_SEED_DOMAIN}"`));
   assert.ok(lnsSource.includes(`PAGE_SEED_DOMAIN = "${PAGE_SEED_DOMAIN}"`));
+  assert.ok(lnsSource.includes(`TIER_DOMAIN = "${TIER_DOMAIN}"`));
+  assert.ok(lnsSource.includes(`SUBNAME_SEED_DOMAIN = "${SUBNAME_SEED_DOMAIN}"`));
+  assert.ok(lnsSource.includes(`SUBPAGE_SEED_DOMAIN = "${SUBPAGE_SEED_DOMAIN}"`));
   assert.ok(lnsSource.includes(`record: "${ASSOCIATED_DATA.record}"`));
   assert.ok(lnsSource.includes(`page: "${ASSOCIATED_DATA.page}"`));
   assert.ok(lnsSource.includes(`pad32("${PDA_PREFIX_TEXT}")`));
@@ -101,6 +115,9 @@ test("derive.mjs constants match lns-browser/src/lns.js verbatim (without import
   assert.ok(lnsSource.includes(`PROFILE_BLOCK = ${PROFILE_BLOCK}`));
   assert.ok(lnsSource.includes(`GRACE_MS = 2_592_000_000`));
   assert.equal(GRACE_MS, 2_592_000_000);
+  assert.equal(DEFAULT_CONFIG.sequencer, "https://testnet.lez.logos.co/");
+  assert.equal(DEFAULT_CONFIG.registry, "7UDc3BkLYFtZnzrztiui4zZidXAcGYg1LVGbk3xqTB3U");
+  assert.ok(lnsSource.includes(`sequencer: "${DEFAULT_CONFIG.sequencer}"`));
   assert.ok(lnsSource.includes(`registry: "${DEFAULT_CONFIG.registry}"`));
 });
 
@@ -251,4 +268,119 @@ test("deriveName matches Node 24 node:crypto argon2id with lns.js parameters and
   const openedPage = decodePageContent(openSealed(derivedDemo.key, decodedPage.sealed, "page"));
   assert.equal(openedPage.contentType, "text/html; charset=utf-8");
   assert.equal(new TextDecoder().decode(openedPage.body), "<p>Hi</p>");
+});
+
+test("v8 tieredId, NameRecord/SubnameRecord round-trips, and getAccountView resolution", async () => {
+  assert.equal(priceTierForLen(1), PRICE_TIER_5);
+  assert.equal(priceTierForLen(5), PRICE_TIER_5);
+  assert.equal(priceTierForLen(6), PRICE_TIER_6_7);
+  assert.equal(priceTierForLen(7), PRICE_TIER_6_7);
+  assert.equal(priceTierForLen(8), PRICE_TIER_8_PLUS);
+
+  const derived = await deriveName("demo");
+  const expectedSlotId = new Uint8Array(
+    await globalThis.crypto.subtle.digest(
+      "SHA-256",
+      concatBytes(utf8.encode(TIER_DOMAIN), Uint8Array.of(PRICE_TIER_5), derived.id),
+    ),
+  );
+  assert.deepEqual(derived.slotId, expectedSlotId);
+  assert.deepEqual(tieredId(derived.id, PRICE_TIER_5), expectedSlotId);
+
+  const payout = base58Encode(new Uint8Array(32).fill(0x22));
+  const payTo = base58Encode(new Uint8Array(32).fill(0x33));
+  const ownerTag = new Uint8Array(32).fill(0x11);
+  const generation = new Uint8Array(32).fill(0x44);
+  const nftTokenId = new Uint8Array(32).fill(0x55);
+  const sealed = seal(
+    derived.key,
+    encodeProfile({ name: "demo", texts: { cid: "zDvMockCid0001", "cid.type": "links" } }),
+    "record",
+  );
+  const v8Bytes = encodeNameRecord({
+    version: 8,
+    ownerTag,
+    expires: 1_800_000_000_000,
+    sealed,
+    claimed: true,
+    priceTier: PRICE_TIER_5,
+    generation,
+    subnameSale: { price: 1_500_000n, payout },
+    nftTokenId,
+    nftShielded: true,
+    listing: {
+      price: 25_000_000n,
+      payTo,
+      expiresAt: 1_750_000_000_000,
+      nonce: 7,
+      inMarket: true,
+    },
+    listingNonce: 8,
+    siteListed: 3,
+  });
+  const dec = decodeNameRecord(v8Bytes);
+  assert.equal(dec.version, 8);
+  assert.equal(dec.ownerTag, "11".repeat(32));
+  assert.equal(dec.expires, 1_800_000_000_000);
+  assert.equal(dec.claimed, true);
+  assert.equal(dec.priceTier, PRICE_TIER_5);
+  assert.equal(dec.generation, "44".repeat(32));
+  assert.deepEqual(dec.subnameSale, { price: 1_500_000n, payout });
+  assert.equal(dec.nftTokenId, "55".repeat(32));
+  assert.equal(dec.nftShielded, true);
+  assert.deepEqual(dec.listing, {
+    price: 25_000_000n,
+    payTo,
+    expiresAt: 1_750_000_000_000,
+    nonce: 7,
+    inMarket: true,
+  });
+  assert.equal(dec.listingNonce, 8);
+  assert.equal(dec.siteListed, 3);
+
+  const permSub = decodeSubnameRecord(
+    encodeSubnameRecord({ version: 8, ownerTag, kind: { type: "permanent" }, sealed }),
+  );
+  assert.equal(permSub.version, 8);
+  assert.deepEqual(permSub.kind, { type: "permanent" });
+
+  const revSub = decodeSubnameRecord(
+    encodeSubnameRecord({
+      version: 8,
+      ownerTag,
+      kind: { type: "revocable", parentGeneration: "44".repeat(32) },
+      sealed,
+    }),
+  );
+  assert.deepEqual(revSub.kind, { type: "revocable", parentGeneration: "44".repeat(32) });
+
+  // Resolve a v8 record stored at tiered slotId via LEZ 0.4 getAccountView / actor_states
+  const slotAddr = recordAddress(DEFAULT_CONFIG.registry, derived.slotId);
+  const calls = [];
+  const fakeFetch = async (_url, init) => {
+    const req = JSON.parse(init.body);
+    calls.push(req);
+    const { account_id, program_account_id } = req.params[0];
+    const result =
+      account_id === slotAddr
+        ? { data: { actor_states: { [program_account_id]: Array.from(v8Bytes) } } }
+        : null;
+    return new Response(JSON.stringify({ jsonrpc: "2.0", id: req.id, result }), {
+      status: 200,
+      headers: { "Content-Type": "application/json" },
+    });
+  };
+  const resolved = await resolveName("fake://lez", DEFAULT_CONFIG.registry, "demo", {
+    now: 1_700_000_000_000,
+    fetchImpl: fakeFetch,
+  });
+  assert.equal(resolved.version, 8);
+  assert.equal(resolved.recordAddress, slotAddr);
+  assert.equal(resolved.cid, "zDvMockCid0001");
+  assert.equal(resolved.siteListed, 3);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].method, "getAccountView");
+  assert.deepEqual(calls[0].params, [
+    { account_id: slotAddr, program_account_id: DEFAULT_CONFIG.registry },
+  ]);
 });

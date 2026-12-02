@@ -121,8 +121,8 @@ Place `lns.json` at the root of your site repository:
 | `lns.replace` | No | Object mapping site-relative paths (for example `"apps/index.html"`) to `{ "command": "...", "output": "..." }`. Each command runs before LNS upload with `LNS_NAME` and `LNS_RPC` set, and `output` replaces that path in the LNS tree only (the `https://` copy is untouched). |
 | `lns.excludeScripts` | No | Boolean (default `false`). When `true`, leaves `.js`/`.mjs` files and `<script>` tags out of the LNS tree only while keeping them intact for `https://`. |
 | `storage` | For LNS | Logos Storage REST API URL. Accepts both bare host URLs (`http://127.0.0.1:18183`) and full API URLs (`http://127.0.0.1:18183/api/storage/v1`); `/api/storage/v1` is appended automatically when missing. Falls back to `LOGOS_STORAGE_API`. |
-| `rpc` | No | LEZ 0.4 sequencer JSON-RPC URL (default: `https://lez.nameswallet.app/`, or `LNS_SEQUENCER_URL`). |
-| `registry` | No | LNS registry program account ID (default: `6Yxj5k8AiuBSuMAYVQFGrYKjJGUSSaWWgoB9D9XXN3gA`, or `LNS_REGISTRY`). |
+| `rpc` | No | LEZ 0.4 sequencer JSON-RPC URL (default: `https://testnet.lez.logos.co/`, or `LNS_SEQUENCER_URL`). |
+| `registry` | No | LNS registry program account ID (default: `7UDc3BkLYFtZnzrztiui4zZidXAcGYg1LVGbk3xqTB3U`, or `LNS_REGISTRY`). |
 | `names` | No | Command name or path to your local `names` CLI binary (default: `"names"`). `lns publish` never reads, prints, or passes private keys or passwords; the CLI uses your own wallet. |
 | `https.url` | Unless `--lns-only` | Public `https://` base URL where the site is served (for example `"https://nameswallet.app"`). Verified via `/.well-known/lns.json` and one page fetch. |
 | `https.command` | Unless `--lns-only` | Your own deploy command run in the repo root with `LNS_ROOT_CID` and `LNS_ROOT_SHA256` set in its environment. Its exit code decides success. |
@@ -251,8 +251,8 @@ Create `lns.json` at the root of the `nameswallet.app` site repository (use port
     "excludeScripts": true
   },
   "storage": "http://127.0.0.1:18183",
-  "rpc": "https://lez.nameswallet.app/",
-  "registry": "6Yxj5k8AiuBSuMAYVQFGrYKjJGUSSaWWgoB9D9XXN3gA",
+  "rpc": "https://testnet.lez.logos.co/",
+  "registry": "7UDc3BkLYFtZnzrztiui4zZidXAcGYg1LVGbk3xqTB3U",
   "names": "names",
   "https": {
     "url": "https://nameswallet.app",

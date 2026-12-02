@@ -12,9 +12,11 @@ import {
   encodePageContent,
   encodeProfile,
   pageAddress,
+  priceTierForLen,
   recordAddress,
   seal,
   sha256Hex,
+  tieredId,
 } from "../derive.mjs";
 import { MANIFEST_KIND } from "../storage.mjs";
 import { runSnapshot } from "../snapshot.mjs";
@@ -745,6 +747,55 @@ test("Finding 19: folder list bytes count toward maxSiteBytes, index aliases res
     });
     assert.equal(ok2.errors.length, 0);
     assert.equal(await exists(join(outDir, "lns", "limits", "sub")), false);
+  } finally {
+    await rm(outDir, { recursive: true, force: true });
+  }
+});
+
+test("v8 tiered NameRecord and on-chain page resolve at slotId on LEZ 0.4", async () => {
+  const outDir = await mkdtemp(join(tmpdir(), "lns-gw-v8-"));
+  try {
+    const env = createFakeEnv();
+    const { id, key } = await deriveName("v8site");
+    const tier = priceTierForLen("v8site".length);
+    const slotId = tieredId(id, tier);
+    const recAddr = recordAddress(DEFAULT_CONFIG.registry, slotId);
+    const pgAddr = pageAddress(DEFAULT_CONFIG.registry, slotId);
+
+    const sealedRec = seal(key, encodeProfile({ name: "v8site", texts: {} }), "record");
+    env.accounts.set(
+      recAddr,
+      encodeNameRecord({
+        version: 8,
+        sealed: sealedRec,
+        priceTier: tier,
+        generation: new Uint8Array(32).fill(0x0a),
+        siteListed: 0,
+      }),
+    );
+    const html = "<!doctype html><html><head><title>v8</title></head><body><h1>LNS v8</h1></body></html>";
+    const bodyBytes = utf8.encode(html);
+    env.accounts.set(
+      pgAddr,
+      encodePage(seal(key, encodePageContent("text/html; charset=utf-8", bodyBytes), "page")),
+    );
+
+    const res = await runSnapshot({
+      names: ["v8site"],
+      outDir,
+      sequencer: FAKE_CHAIN_URL,
+      registry: DEFAULT_CONFIG.registry,
+      storageApi: "",
+      fetchImpl: env.fetchImpl,
+      now: () => Date.parse("2026-12-01T00:00:00.000Z"),
+    });
+
+    assert.equal(res.errors.length, 0);
+    assert.equal(res.sites[0].name, "v8site");
+    assert.equal(res.sites[0].source, "chain");
+    assert.equal(res.sites[0].hash, sha256Hex(bodyBytes));
+    const written = await readFile(join(outDir, "lns", "v8site", "index.html"), "utf-8");
+    assert.match(written, /<h1>LNS v8<\/h1>/);
   } finally {
     await rm(outDir, { recursive: true, force: true });
   }

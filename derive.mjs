@@ -47,10 +47,10 @@ export const SITE_BUCKETS = 16;
 export const SITE_BUCKET_MAX = 32;
 
 export const DEFAULT_CONFIG = Object.freeze({
-  sequencer: "https://lez.nameswallet.app/",
-  registry: "6Yxj5k8AiuBSuMAYVQFGrYKjJGUSSaWWgoB9D9XXN3gA",
+  sequencer: "https://testnet.lez.logos.co/",
+  registry: "7UDc3BkLYFtZnzrztiui4zZidXAcGYg1LVGbk3xqTB3U",
   storageApi: process.env.LOGOS_STORAGE_API || "",
-  network: "lez-0.4-rc3",
+  network: "lez-testnet",
 });
 
 export const DEFAULT_DERIVE_CACHE_MAX = 4096;
