@@ -32,6 +32,7 @@ import {
 } from "./derive.mjs";
 import { FloodBusyError, FloodGuard, LruCache, SingleFlight } from "./flood.mjs";
 import { loadGatewayConfig } from "./gateway-config.mjs";
+import { fetchLezChunkFile, lezChunkHashFromCid } from "./lezchunk.mjs";
 import {
   isBinaryDownloadPath,
   isLinksContentType,
@@ -1238,6 +1239,45 @@ export function createGatewayHandler({
 
   async function loadSiteRoot(siteEntry, signal = null) {
     const { name, record, derived } = siteEntry;
+
+    // A lez-chunk CID: the file lives in LEZ transactions, not in Logos Storage. The CID itself is the
+    // check (sha256 of the manifest transaction), so no cid.sha256 pin is needed; every piece, the
+    // Merkle root and the file's SHA-256 are verified in lezchunk.mjs before anything is served.
+    if (record.cid && lezChunkHashFromCid(record.cid)) {
+      if (siteEntry.rootState && siteEntry.rootState.rootCid === record.cid) {
+        return siteEntry.rootState;
+      }
+      // Runs without this request's signal: the work is shared by every waiting visitor and bounded
+      // by lezchunk.mjs's per-call timeout.
+      return rootSingleFlight.run(`lez:${name}:${record.cid}`, async () => {
+        if (siteEntry.rootState && siteEntry.rootState.rootCid === record.cid) {
+          return siteEntry.rootState;
+        }
+        let file;
+        try {
+          file = await fetchLezChunkFile(config.sequencer, record.cid);
+        } catch (err) {
+          throw new GatewayError(502, "File failed its check on LEZ", `This site's file on LEZ failed its check: ${err && err.message ? err.message : err}`);
+        }
+        if (blocklist.isHashBlocked(file.fileSha256).blocked) {
+          throw new GatewayError(451, "Site removed", "This site has been removed from this gateway.", {
+            code: "GATEWAY_BLOCKED",
+            cacheControl: CACHE_CONTROL_BLOCKED,
+          });
+        }
+        const sniffed = sniffContentType(file.bytes, file.mime);
+        assertNotRefusedActiveAsset("/index.html", sniffed);
+        const bare = bareMimeType(sniffed);
+        if (bare !== "text/html" && bare !== "text/plain") {
+          throw new GatewayError(415, "Unsupported root type", "A file on LEZ shown as a site must be HTML or plain text.", {
+            cacheControl: CACHE_CONTROL_NOT_FOUND,
+          });
+        }
+        const state = { kind: "single", source: "lez-chunk", rootCid: record.cid, rootSha256: file.fileSha256, bytes: file.bytes, contentType: sniffed };
+        siteEntry.rootState = state;
+        return state;
+      });
+    }
 
     if (record.cid) {
       if (!record.cidSha256 || !SHA256_RE.test(record.cidSha256)) {
