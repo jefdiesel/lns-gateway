@@ -73,7 +73,8 @@ export const SVG_HTTP_CSP =
 
 export const CACHE_CONTROL_IMMUTABLE = "public, max-age=31536000, immutable";
 export const CACHE_CONTROL_SHORT = "public, max-age=60, s-maxage=120, stale-while-revalidate=300, stale-if-error=86400";
-export const CACHE_CONTROL_NOT_FOUND = "public, max-age=300, s-maxage=300";
+// Short: a name that gets a site (or a file on LEZ) shows within seconds, while a flood still hits the CDN.
+export const CACHE_CONTROL_NOT_FOUND = "public, max-age=10, s-maxage=10";
 export const CACHE_CONTROL_BLOCKED = "public, max-age=300, s-maxage=3600";
 export const CACHE_CONTROL_NO_STORE = "no-store";
 
