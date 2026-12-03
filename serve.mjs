@@ -32,7 +32,7 @@ import {
 } from "./derive.mjs";
 import { FloodBusyError, FloodGuard, LruCache, SingleFlight } from "./flood.mjs";
 import { loadGatewayConfig } from "./gateway-config.mjs";
-import { fetchLezChunkFile, lezChunkHashFromCid } from "./lezchunk.mjs";
+import { fetchLezChunkFile, lezChunkCidFromHash, lezChunkHashFromCid } from "./lezchunk.mjs";
 import {
   isBinaryDownloadPath,
   isLinksContentType,
@@ -968,6 +968,48 @@ export function createGatewayHandler({
   // so a kept copy is always right). Small: 64 files.
   const lezFileCache = new LruCache(64);
   const lezFileSingleFlight = new SingleFlight();
+
+  /** Serves the file a lez-chunk CID names, verified, with its own type (lezchunk.mjs checks every byte). */
+  async function serveLezFile(req, res, name, cid) {
+        let file = lezFileCache.get(cid);
+    if (!file) {
+      file = await lezFileSingleFlight.run(`lezfile:${cid}`, async () => {
+        try {
+          return await fetchLezChunkFile(config.sequencer, cid);
+        } catch (err) {
+          throw new GatewayError(502, "File failed its check on LEZ", `This file on LEZ failed its check: ${err && err.message ? err.message : err}`);
+        }
+      });
+      lezFileCache.set(cid, file);
+    }
+    if (blocklist.isHashBlocked(file.fileSha256).blocked) {
+      throw new GatewayError(451, "Removed", "This file has been removed from this gateway.", { code: "GATEWAY_BLOCKED", cacheControl: CACHE_CONTROL_BLOCKED });
+    }
+    const EXT = { "image/jpeg": ".jpg", "image/png": ".png", "image/gif": ".gif", "image/webp": ".webp", "image/svg+xml": ".svg", "text/html": ".html", "text/plain": ".txt", "text/css": ".css", "application/pdf": ".pdf", "audio/mpeg": ".mp3", "video/mp4": ".mp4", "application/json": ".json" };
+    const bare = String(file.mime || "").split(";")[0].trim().toLowerCase();
+    const fromName = (String(file.filename || "").match(/\.[A-Za-z0-9]{1,8}$/) || [""])[0].toLowerCase();
+    const ext = EXT[bare] || fromName || ".bin";
+    sendContentResponse(req, res, {
+      name,
+      rootSha256: file.fileSha256,
+      fileSha256: file.fileSha256,
+      source: "lez-chunk",
+      sitePath: "/file" + ext,
+      rawBytes: file.bytes,
+      allowIndex: false,
+      cacheControl: CACHE_CONTROL_IMMUTABLE,
+      etag: `"${file.fileSha256}"`,
+    });
+  }
+
+  /** The lez-chunk CID a name points at: its `cid` record if that is a lez-chunk CID, else an older
+   *  `chunk` record (64 hex, the manifest transaction hash), else null. */
+  function lezCidOfRecord(record) {
+    if (record && record.cid && lezChunkHashFromCid(record.cid)) return record.cid;
+    const chunk = String((record && record.texts && record.texts.chunk) || "").trim().toLowerCase();
+    return /^[0-9a-f]{64}$/.test(chunk) ? lezChunkCidFromHash(chunk) : null;
+  }
+
   const limiter = new DownloadLimiter({
     maxGlobal: config.storageConcurrency,
     maxPerSite: config.storageConcurrencyPerSite,
@@ -1978,35 +2020,7 @@ export function createGatewayHandler({
           sendNoSitePage(req, res);
           return;
         }
-        let file = lezFileCache.get(cid);
-        if (!file) {
-          file = await lezFileSingleFlight.run(`lezfile:${cid}`, async () => {
-            try {
-              return await fetchLezChunkFile(config.sequencer, cid);
-            } catch (err) {
-              throw new GatewayError(502, "File failed its check on LEZ", `This file on LEZ failed its check: ${err && err.message ? err.message : err}`);
-            }
-          });
-          lezFileCache.set(cid, file);
-        }
-        if (blocklist.isHashBlocked(file.fileSha256).blocked) {
-          throw new GatewayError(451, "Removed", "This file has been removed from this gateway.", { code: "GATEWAY_BLOCKED", cacheControl: CACHE_CONTROL_BLOCKED });
-        }
-        const EXT = { "image/jpeg": ".jpg", "image/png": ".png", "image/gif": ".gif", "image/webp": ".webp", "image/svg+xml": ".svg", "text/html": ".html", "text/plain": ".txt", "text/css": ".css", "application/pdf": ".pdf", "audio/mpeg": ".mp3", "video/mp4": ".mp4", "application/json": ".json" };
-        const bare = String(file.mime || "").split(";")[0].trim().toLowerCase();
-        const fromName = (String(file.filename || "").match(/\.[A-Za-z0-9]{1,8}$/) || [""])[0].toLowerCase();
-        const ext = EXT[bare] || fromName || ".bin";
-        sendContentResponse(req, res, {
-          name,
-          rootSha256: file.fileSha256,
-          fileSha256: file.fileSha256,
-          source: "lez-chunk",
-          sitePath: "/file" + ext,
-          rawBytes: file.bytes,
-          allowIndex: false,
-          cacheControl: CACHE_CONTROL_IMMUTABLE,
-          etag: `"${file.fileSha256}"`,
-        });
+        await serveLezFile(req, res, name, cid);
         return;
       }
 
@@ -2028,6 +2042,29 @@ export function createGatewayHandler({
       if (String(texts.gateway || "").trim().toLowerCase() === "off") {
         sendNoSitePage(req, res);
         return;
+      }
+
+      // A name whose file lives on LEZ (lez-chunk): a page goes through the normal site path below (its
+      // record is given the CID); any other file (an image, a PDF…) is served itself at the root.
+      const lezCid = lezCidOfRecord(siteEntry.record);
+      if (lezCid) {
+        if (siteEntry.record.cid !== lezCid) siteEntry.record = { ...siteEntry.record, cid: lezCid };
+        const cleanRoot = normalizeSitePath(reqPath);
+        if (cleanRoot === "/" || cleanRoot === "/index.html") {
+          const peek = lezFileCache.get(lezCid) || (await lezFileSingleFlight.run(`lezfile:${lezCid}`, async () => {
+            try {
+              return await fetchLezChunkFile(config.sequencer, lezCid);
+            } catch (err) {
+              throw new GatewayError(502, "File failed its check on LEZ", `This file on LEZ failed its check: ${err && err.message ? err.message : err}`);
+            }
+          }));
+          lezFileCache.set(lezCid, peek);
+          const bareType = String(peek.mime || "").split(";")[0].trim().toLowerCase();
+          if (bareType !== "text/html" && bareType !== "text/plain") {
+            await serveLezFile(req, res, name, lezCid);
+            return;
+          }
+        }
       }
 
       const allowIndex = String(texts["gateway.index"] || "").trim().toLowerCase() === "on";
