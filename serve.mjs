@@ -964,6 +964,10 @@ export function createGatewayHandler({
   }
 
   const rootSingleFlight = new SingleFlight();
+  // `/.lez/<cid>`: files stored in LEZ transactions (lez-chunk), verified, kept by CID (content-addressed,
+  // so a kept copy is always right). Small: 64 files.
+  const lezFileCache = new LruCache(64);
+  const lezFileSingleFlight = new SingleFlight();
   const limiter = new DownloadLimiter({
     maxGlobal: config.storageConcurrency,
     maxPerSite: config.storageConcurrencyPerSite,
@@ -1961,6 +1965,47 @@ export function createGatewayHandler({
           cacheControl: CACHE_CONTROL_BLOCKED,
           abuseUrl: config.abuseUrl,
           name,
+        });
+        return;
+      }
+
+      // `/.lez/<cid>`: a file stored in LEZ transactions (lez-chunk CID), shown with its type on any name's
+      // host, whatever that name points at. Fetched from LEZ and fully verified (lezchunk.mjs) before a byte
+      // is served; the response is immutable (the CID fixes the bytes), so the CDN keeps it.
+      if (reqPath.startsWith("/.lez/")) {
+        const cid = decodeURIComponent(reqPath.slice("/.lez/".length).replace(/\/+$/, ""));
+        if (!lezChunkHashFromCid(cid)) {
+          sendNoSitePage(req, res);
+          return;
+        }
+        let file = lezFileCache.get(cid);
+        if (!file) {
+          file = await lezFileSingleFlight.run(`lezfile:${cid}`, async () => {
+            try {
+              return await fetchLezChunkFile(config.sequencer, cid);
+            } catch (err) {
+              throw new GatewayError(502, "File failed its check on LEZ", `This file on LEZ failed its check: ${err && err.message ? err.message : err}`);
+            }
+          });
+          lezFileCache.set(cid, file);
+        }
+        if (blocklist.isHashBlocked(file.fileSha256).blocked) {
+          throw new GatewayError(451, "Removed", "This file has been removed from this gateway.", { code: "GATEWAY_BLOCKED", cacheControl: CACHE_CONTROL_BLOCKED });
+        }
+        const EXT = { "image/jpeg": ".jpg", "image/png": ".png", "image/gif": ".gif", "image/webp": ".webp", "image/svg+xml": ".svg", "text/html": ".html", "text/plain": ".txt", "text/css": ".css", "application/pdf": ".pdf", "audio/mpeg": ".mp3", "video/mp4": ".mp4", "application/json": ".json" };
+        const bare = String(file.mime || "").split(";")[0].trim().toLowerCase();
+        const fromName = (String(file.filename || "").match(/\.[A-Za-z0-9]{1,8}$/) || [""])[0].toLowerCase();
+        const ext = EXT[bare] || fromName || ".bin";
+        sendContentResponse(req, res, {
+          name,
+          rootSha256: file.fileSha256,
+          fileSha256: file.fileSha256,
+          source: "lez-chunk",
+          sitePath: "/file" + ext,
+          rawBytes: file.bytes,
+          allowIndex: false,
+          cacheControl: CACHE_CONTROL_IMMUTABLE,
+          etag: `"${file.fileSha256}"`,
         });
         return;
       }
