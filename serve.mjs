@@ -13,7 +13,9 @@
 
 import { createHash, timingSafeEqual } from "node:crypto";
 import { realpathSync } from "node:fs";
-import { readFile } from "node:fs/promises";
+import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { execFile } from "node:child_process";
+import { homedir } from "node:os";
 import http from "node:http";
 import { basename, extname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -1029,13 +1031,46 @@ export function createGatewayHandler({
     return null;
   }
 
+  // Share-card images: link-preview bots (X, iMessage, Discord…) give up on big images, so a card
+  // gets a JPEG of at most 1200 px made once per CID (macOS `sips`) and kept on disk by CID.
+  const CARD_DIR = process.env.GATEWAY_CARD_DIR || resolve(homedir(), "lns-gateway-app/var/cards");
+  const cardSingleFlight = new SingleFlight();
+  async function lezCardJpeg(cid, file) {
+    const out = resolve(CARD_DIR, `${cid}.jpg`);
+    try {
+      return await readFile(out);
+    } catch {
+      // not made yet
+    }
+    return cardSingleFlight.run(`card:${cid}`, async () => {
+      await mkdir(CARD_DIR, { recursive: true });
+      const src = resolve(CARD_DIR, `${cid}.src`);
+      const tmp = resolve(CARD_DIR, `${cid}.tmp.jpg`);
+      await writeFile(src, file.bytes);
+      await new Promise((ok, fail) =>
+        execFile("/usr/bin/sips", ["-Z", "1200", "-s", "format", "jpeg", "-s", "formatOptions", "82", src, "--out", tmp], { timeout: 30000 }, (err) =>
+          err ? fail(err) : ok(),
+        ),
+      );
+      await rename(tmp, out);
+      return readFile(out);
+    });
+  }
+
   /** A name whose file on LEZ is an image: a page showing only the artwork, with a share card
    *  (Open Graph / X large image) that is the artwork itself. The image is /.lez/<cid> on this host. */
-  function serveLezImagePage(req, res, name, cid, file) {
+  async function serveLezImagePage(req, res, name, cid, file) {
     const host = `${name}.${config.domain}`;
-    const imageUrl = `https://${host}/.lez/${cid}`;
-    const type = String(file.mime || "").split(";")[0].trim().toLowerCase();
-    const size = imageSize(file.bytes);
+    let card = null;
+    try {
+      card = await lezCardJpeg(cid, file);
+    } catch {
+      card = null;
+    }
+    const imageUrl = card ? `https://${host}/.lez/${cid}/card.jpg` : `https://${host}/.lez/${cid}`;
+    const type = card ? "image/jpeg" : String(file.mime || "").split(";")[0].trim().toLowerCase();
+    const size = imageSize(card || file.bytes);
+    const pageSize = imageSize(file.bytes);
     const e = escapeHtml;
     const html = `<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
@@ -1053,7 +1088,7 @@ ${size ? `<meta property="og:image:width" content="${size[0]}">\n<meta property=
 <meta name="twitter:image" content="${e(imageUrl)}">
 <meta name="twitter:image:alt" content="${e(name)}">
 <style>html,body{margin:0;height:100%;background:#111}body{display:flex;align-items:center;justify-content:center}img{max-width:100vw;max-height:100vh;object-fit:contain;display:block}</style>
-</head><body><img src="/.lez/${e(cid)}" alt="${e(name)}"${size ? ` width="${size[0]}" height="${size[1]}"` : ""}></body></html>
+</head><body><img src="/.lez/${e(cid)}" alt="${e(name)}"${pageSize ? ` width="${pageSize[0]}" height="${pageSize[1]}"` : ""}></body></html>
 `;
     const body = Buffer.from(html, "utf-8");
     applySecurityHeaders(res, { allowIndex: false, csp: GATEWAY_HTTP_CSP, allowCors: false });
@@ -2076,6 +2111,35 @@ ${size ? `<meta property="og:image:width" content="${size[0]}">\n<meta property=
       // `/.lez/<cid>`: a file stored in LEZ transactions (lez-chunk CID), shown with its type on any name's
       // host, whatever that name points at. Fetched from LEZ and fully verified (lezchunk.mjs) before a byte
       // is served; the response is immutable (the CID fixes the bytes), so the CDN keeps it.
+      if (reqPath === "/robots.txt") {
+        applySecurityHeaders(res, { allowIndex: false, csp: GATEWAY_HTTP_CSP, allowCors: false });
+        res.setHeader("Content-Type", "text/plain; charset=utf-8");
+        res.setHeader("Cache-Control", CACHE_CONTROL_SHORT);
+        res.writeHead(200);
+        res.end(req.method === "HEAD" ? undefined : "User-agent: *\nAllow: /\n");
+        return;
+      }
+      const cardMatch = /^\/\.lez\/([^/]+)\/card\.jpg$/.exec(reqPath);
+      if (cardMatch) {
+        const cid = decodeURIComponent(cardMatch[1]);
+        if (!lezChunkHashFromCid(cid)) {
+          sendNoSitePage(req, res);
+          return;
+        }
+        let file = lezFileCache.get(cid);
+        if (!file) {
+          file = await lezFileSingleFlight.run(`lezfile:${cid}`, () => fetchLezChunkFile(config.sequencer, cid));
+          lezFileCache.set(cid, file);
+        }
+        const jpeg = await lezCardJpeg(cid, file);
+        applySecurityHeaders(res, { allowIndex: false, csp: ASSET_HTTP_CSP, allowCors: true });
+        res.setHeader("Content-Type", "image/jpeg");
+        res.setHeader("Cache-Control", CACHE_CONTROL_IMMUTABLE);
+        res.setHeader("Content-Length", String(jpeg.length));
+        res.writeHead(200);
+        res.end(req.method === "HEAD" ? undefined : jpeg);
+        return;
+      }
       if (reqPath.startsWith("/.lez/")) {
         const cid = decodeURIComponent(reqPath.slice("/.lez/".length).replace(/\/+$/, ""));
         if (!lezChunkHashFromCid(cid)) {
@@ -2123,7 +2187,7 @@ ${size ? `<meta property="og:image:width" content="${size[0]}">\n<meta property=
           lezFileCache.set(lezCid, peek);
           const bareType = String(peek.mime || "").split(";")[0].trim().toLowerCase();
           if (["image/jpeg", "image/png", "image/gif", "image/webp"].includes(bareType)) {
-            serveLezImagePage(req, res, name, lezCid, peek);
+            await serveLezImagePage(req, res, name, lezCid, peek);
             return;
           }
           if (bareType !== "text/html" && bareType !== "text/plain") {
