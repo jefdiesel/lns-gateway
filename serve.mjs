@@ -1003,6 +1003,67 @@ export function createGatewayHandler({
     });
   }
 
+  /** Pixel size of a PNG/JPEG/GIF/WebP (for the share card), or null. */
+  function imageSize(b) {
+    try {
+      if (b.length > 24 && b.readUInt32BE(0) === 0x89504e47) return [b.readUInt32BE(16), b.readUInt32BE(20)];
+      if (b.length > 10 && b.toString("latin1", 0, 3) === "GIF") return [b.readUInt16LE(6), b.readUInt16LE(8)];
+      if (b.length > 30 && b.toString("latin1", 0, 4) === "RIFF" && b.toString("latin1", 8, 12) === "WEBP") {
+        const kind = b.toString("latin1", 12, 16);
+        if (kind === "VP8X") return [1 + b.readUIntLE(24, 3), 1 + b.readUIntLE(27, 3)];
+        if (kind === "VP8 ") return [b.readUInt16LE(26) & 0x3fff, b.readUInt16LE(28) & 0x3fff];
+        if (kind === "VP8L") { const v = b.readUInt32LE(21); return [1 + (v & 0x3fff), 1 + ((v >> 14) & 0x3fff)]; }
+      }
+      if (b.length > 4 && b[0] === 0xff && b[1] === 0xd8) {
+        let i = 2;
+        while (i + 9 < b.length) {
+          if (b[i] !== 0xff) { i++; continue; }
+          const m = b[i + 1];
+          if (m >= 0xc0 && m <= 0xcf && m !== 0xc4 && m !== 0xc8 && m !== 0xcc) return [b.readUInt16BE(i + 7), b.readUInt16BE(i + 5)];
+          i += 2 + b.readUInt16BE(i + 2);
+        }
+      }
+    } catch {
+      return null;
+    }
+    return null;
+  }
+
+  /** A name whose file on LEZ is an image: a page showing only the artwork, with a share card
+   *  (Open Graph / X large image) that is the artwork itself. The image is /.lez/<cid> on this host. */
+  function serveLezImagePage(req, res, name, cid, file) {
+    const host = `${name}.${config.domain}`;
+    const imageUrl = `https://${host}/.lez/${cid}`;
+    const type = String(file.mime || "").split(";")[0].trim().toLowerCase();
+    const size = imageSize(file.bytes);
+    const e = escapeHtml;
+    const html = `<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>${e(name)}</title>
+<meta property="og:type" content="website">
+<meta property="og:title" content="${e(name)}">
+<meta property="og:url" content="https://${e(host)}/">
+<meta property="og:image" content="${e(imageUrl)}">
+<meta property="og:image:secure_url" content="${e(imageUrl)}">
+<meta property="og:image:type" content="${e(type)}">
+${size ? `<meta property="og:image:width" content="${size[0]}">\n<meta property="og:image:height" content="${size[1]}">\n` : ""}<meta property="og:image:alt" content="${e(name)}">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="${e(name)}">
+<meta name="twitter:image" content="${e(imageUrl)}">
+<meta name="twitter:image:alt" content="${e(name)}">
+<style>html,body{margin:0;height:100%;background:#111}body{display:flex;align-items:center;justify-content:center}img{max-width:100vw;max-height:100vh;object-fit:contain;display:block}</style>
+</head><body><img src="/.lez/${e(cid)}" alt="${e(name)}"${size ? ` width="${size[0]}" height="${size[1]}"` : ""}></body></html>
+`;
+    const body = Buffer.from(html, "utf-8");
+    applySecurityHeaders(res, { allowIndex: false, csp: GATEWAY_HTTP_CSP, allowCors: false });
+    res.setHeader("Content-Type", "text/html; charset=utf-8");
+    res.setHeader("Cache-Control", CACHE_CONTROL_SHORT);
+    res.setHeader("Content-Length", String(body.length));
+    res.writeHead(200);
+    res.end(req.method === "HEAD" ? undefined : body);
+  }
+
   /** The lez-chunk CID a name points at: its `cid` record if that is a lez-chunk CID, else an older
    *  `chunk` record (64 hex, the manifest transaction hash), else null. */
   function lezCidOfRecord(record) {
@@ -2061,6 +2122,10 @@ export function createGatewayHandler({
           }));
           lezFileCache.set(lezCid, peek);
           const bareType = String(peek.mime || "").split(";")[0].trim().toLowerCase();
+          if (["image/jpeg", "image/png", "image/gif", "image/webp"].includes(bareType)) {
+            serveLezImagePage(req, res, name, lezCid, peek);
+            return;
+          }
           if (bareType !== "text/html" && bareType !== "text/plain") {
             await serveLezFile(req, res, name, lezCid);
             return;
