@@ -971,7 +971,7 @@ export function createGatewayHandler({
   const lezFileSingleFlight = new SingleFlight();
 
   /** Serves the file a lez-chunk CID names, verified, with its own type (lezchunk.mjs checks every byte). */
-  async function serveLezFile(req, res, name, cid) {
+  async function serveLezFile(req, res, name, cid, cacheControl = CACHE_CONTROL_IMMUTABLE) {
         let file = lezFileCache.get(cid);
     if (!file) {
       file = await lezFileSingleFlight.run(`lezfile:${cid}`, async () => {
@@ -998,7 +998,7 @@ export function createGatewayHandler({
       sitePath: "/file" + ext,
       rawBytes: file.bytes,
       allowIndex: false,
-      cacheControl: CACHE_CONTROL_IMMUTABLE,
+      cacheControl,
       etag: `"${file.fileSha256}"`,
     });
   }
@@ -2127,7 +2127,8 @@ ${size ? `<meta property="og:image:width" content="${size[0]}">\n<meta property=
             return;
           }
           if (bareType !== "text/html" && bareType !== "text/plain") {
-            await serveLezFile(req, res, name, lezCid);
+            // The name can point elsewhere later: short cache here; /.lez/<cid> stays immutable.
+            await serveLezFile(req, res, name, lezCid, CACHE_CONTROL_SHORT);
             return;
           }
         }
