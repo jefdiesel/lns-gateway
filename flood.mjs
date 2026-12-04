@@ -372,7 +372,8 @@ export class FloodGuard {
     unknownRpcRate = 20,
     unknownRpcBurst = 20,
     negativeCacheMax = 50_000,
-    negativeCacheTtlMs = 300_000,
+    // 30 s: repeats of the same missing name stay free, and a name registered just now shows within half a minute.
+    negativeCacheTtlMs = 30_000,
     knownNamesPath = "",
     knownNamesMax = 100_000,
     now = () => Date.now(),

@@ -211,7 +211,7 @@ export function loadGatewayConfig(env = process.env, overrides = {}) {
   );
   const negativeCacheTtlMs = parseIntSetting(
     "GATEWAY_NEGATIVE_CACHE_TTL_MS",
-    pick("negativeCacheTtlMs", "GATEWAY_NEGATIVE_CACHE_TTL_MS", 300_000),
+    pick("negativeCacheTtlMs", "GATEWAY_NEGATIVE_CACHE_TTL_MS", 30_000),
     300_000,
     { min: 1000, max: 86_400_000 },
   );
