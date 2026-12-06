@@ -1182,6 +1182,29 @@ ${size ? `<meta property="og:image:width" content="${size[0]}">\n<meta property=
 
   async function downloadVerified(cid, expSha, { maxBytes, expectedSize, signal }) {
     let blob;
+    // A CID is a CID: a lez-chunk one (a ChunkTech file, often inside a ChunkTech folder site) is read from
+    // LEZ transactions and checked there (pieces, Merkle root, SHA-256), then held to the same pinned SHA-256.
+    if (lezChunkHashFromCid(cid)) {
+      let file;
+      try {
+        file = await fetchLezChunkFile(config.sequencer, cid, { signal });
+      } catch (err) {
+        if (signal.aborted) throw signal.reason ?? err;
+        throw new GatewayError(502, "File failed its check on LEZ", `A file of this site on LEZ failed its check: ${err && err.message ? err.message : err}`, {
+          cacheControl: CACHE_CONTROL_NO_STORE,
+        });
+      }
+      if (file.fileSha256 !== expSha) {
+        throw new GatewayError(502, "Integrity check failed", "The file on LEZ does not match the SHA-256 its folder list pins.");
+      }
+      if (file.bytes.length > maxBytes) throw tooLargeError(maxBytes);
+      if (expectedSize !== null && expectedSize !== undefined && file.bytes.length !== expectedSize) {
+        throw new GatewayError(502, "Integrity mismatch", "Content size did not match pinned size.");
+      }
+      blob = { bytes: file.bytes, verified: true, sha256: expSha, contentType: file.mime };
+      blobCache.set(expSha, blob);
+      return blob;
+    }
     try {
       blob = await storageClient.download(cid, {
         expectedSha256: expSha,
@@ -1241,7 +1264,7 @@ ${size ? `<meta property="og:image:width" content="${size[0]}">\n<meta property=
       return cached;
     }
 
-    if (!storageClient || !storageClient.configured) {
+    if (!lezChunkHashFromCid(cid) && (!storageClient || !storageClient.configured)) {
       throw new GatewayError(502, "Storage unavailable", "Logos Storage is not configured on this gateway.");
     }
 
@@ -1407,6 +1430,20 @@ ${size ? `<meta property="og:image:width" content="${size[0]}">\n<meta property=
             code: "GATEWAY_BLOCKED",
             cacheControl: CACHE_CONTROL_BLOCKED,
           });
+        }
+        // A ChunkTech folder site (ChunkTech 0.3.0): the root is a `# lns-links/1` list whose entries
+        // are lez-chunk (or Storage) CIDs with pinned SHA-256s, the same shape as a Storage site.
+        const rootText = new TextDecoder("utf-8", { fatal: false }).decode(file.bytes);
+        if (isLinksListText(rootText)) {
+          const parsed = parseLinksList(rootText);
+          if (!parsed.ok) {
+            throw new GatewayError(502, "Invalid site list", "Root lns-links/1 list is malformed.");
+          }
+          rotateImmEntriesForNewRoot(siteEntry, now());
+          const state = { kind: "links", source: "lez-chunk", rootCid: record.cid, rootSha256: file.fileSha256, rootList: parsed };
+          registerFolderImmEntries(siteEntry, "/", parsed.entries);
+          siteEntry.rootState = state;
+          return state;
         }
         const sniffed = sniffContentType(file.bytes, file.mime);
         assertNotRefusedActiveAsset("/index.html", sniffed);
@@ -2190,7 +2227,9 @@ ${size ? `<meta property="og:image:width" content="${size[0]}">\n<meta property=
             await serveLezImagePage(req, res, name, lezCid, peek);
             return;
           }
-          if (bareType !== "text/html" && bareType !== "text/plain") {
+          // A ChunkTech folder site: its root is a links list; fall through to the site path below.
+          const isFolderList = bareType === "text/vnd.logos.lns-links" || isLinksListText(new TextDecoder("utf-8", { fatal: false }).decode(peek.bytes.subarray(0, 64)));
+          if (!isFolderList && bareType !== "text/html" && bareType !== "text/plain") {
             // The name can point elsewhere later: short cache here; /.lez/<cid> stays immutable.
             await serveLezFile(req, res, name, lezCid, CACHE_CONTROL_SHORT);
             return;
