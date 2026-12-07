@@ -55,8 +55,7 @@ export const DEFAULT_CONFIG = Object.freeze({
   // to one of these, and its pieces to the same one. Any id here may carry format v1 or v2 files.
   lezChunkPrograms: Object.freeze([
     "G6P3usoP91WiTi8ZnvtMLfPgayK5z8wCtoXqC4uJmCHE", // lez-chunk v1 program (LEZ 0.4.1 testnet)
-    // TODO(chunk-v2): add the v2 lez-chunk program id here once it is deployed, e.g.
-    // "<v2 program id>", // lez-chunk v2 program (zstd, pieces up to 448 KiB)
+    "Gh1qTEPBjXcSTrWFuyG5vH3WqtKYesMCHoALGCjKCRVb", // lez-chunk v2 lean program (zstd, pieces up to 448 KiB; deployed 2026-12-07, blocks 8761-8767)
   ]),
 });
 
