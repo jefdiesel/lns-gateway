@@ -1623,11 +1623,11 @@ function sanitizeHtmlBody(
       }
       const canonicalPdf = canonicalizePathString(resolvedPdf);
       const outSrc =
-        urlMode === "subdomain"
+        (urlMode === "subdomain"
           ? canonicalPdf
           : currentName
             ? `/lns/${currentName}${canonicalPdf}`
-            : canonicalPdf;
+            : canonicalPdf) + "?lns-view=inline";
       const cleanIframe = [];
       for (const attr of dedup) {
         if (!ALLOWED_IFRAME_ATTRS.has(attr.name)) continue;

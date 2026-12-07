@@ -240,7 +240,7 @@ test("sanitizer keeps a good same-site pdf iframe, strips disallowed attrs, and 
   assert.equal(res.pdfIframeCount, 1);
   assert.match(
     res.html,
-    /<iframe class="lns-pdf" src="\/farewell\.pdf" title="Farewell to Westphalia \(PDF\)"><\/iframe>/,
+    /<iframe class="lns-pdf" src="\/farewell\.pdf\?lns-view=inline" title="Farewell to Westphalia \(PDF\)"><\/iframe>/,
   );
   assert.ok(res.html.includes(`content="${GATEWAY_PDF_HOST_CSP}"`));
   assert.match(GATEWAY_PDF_HOST_CSP, /(?:^|; )frame-src 'self'(?:;|$)/);
@@ -266,7 +266,7 @@ test("sanitizer keeps a good same-site pdf iframe, strips disallowed attrs, and 
   assert.equal(attrRes.pdfIframeCount, 1);
   assert.match(
     attrRes.html,
-    /<iframe src="\/docs\/Guide\.PDF" title="Guide" class="pdf-box" width="800" height="600" loading="lazy"><\/iframe>/,
+    /<iframe src="\/docs\/Guide\.PDF\?lns-view=inline" title="Guide" class="pdf-box" width="800" height="600" loading="lazy"><\/iframe>/,
   );
   assert.doesNotMatch(attrRes.html, /\bsrcdoc\b|\bsandbox\b|\ballow\b|\bonload\b/i);
   assert.doesNotMatch(attrRes.html, /alert\(/);
@@ -362,7 +362,7 @@ test("sanitizer drops disallowed iframes, 5th iframe, embed, object, and svg ifr
     hasSiteFile,
   });
   assert.equal(typeof htmlStr, "string");
-  assert.match(htmlStr, /<iframe class="lns-pdf" src="\/farewell\.pdf"/);
+  assert.match(htmlStr, /<iframe class="lns-pdf" src="\/farewell\.pdf\?lns-view=inline"/);
 });
 
 test("live gateway: pdf host page gets pdf-host CSP, normal page keeps old CSP byte for byte, and subfolder pdf resolves", async () => {
@@ -437,7 +437,7 @@ test("live gateway: pdf host page gets pdf-host CSP, normal page keeps old CSP b
     assert.equal(hostRes.headers["x-content-type-options"], "nosniff");
     assert.match(
       hostRes.body.toString("utf-8"),
-      /<iframe class="lns-pdf" src="\/farewell\.pdf" title="Farewell to Westphalia \(PDF\)"><\/iframe>/,
+      /<iframe class="lns-pdf" src="\/farewell\.pdf\?lns-view=inline" title="Farewell to Westphalia \(PDF\)"><\/iframe>/,
     );
 
     // Cached render hit still serves the PDF host CSP
@@ -465,12 +465,12 @@ test("live gateway: pdf host page gets pdf-host CSP, normal page keeps old CSP b
     });
     assert.equal(nestedRes.status, 200);
     assert.equal(nestedRes.headers["content-security-policy"], GATEWAY_PDF_HOST_HTTP_CSP);
-    assert.match(nestedRes.body.toString("utf-8"), /<iframe src="\/docs\/nested\.pdf" title="Nested"><\/iframe>/);
+    assert.match(nestedRes.body.toString("utf-8"), /<iframe src="\/docs\/nested\.pdf\?lns-view=inline" title="Nested"><\/iframe>/);
 
-    // 4. .pdf with Sec-Fetch-Dest: iframe -> inline pdf headers + Vary
+    // 4. The inline URL (what the sanitizer writes into the frame) -> inline pdf headers, no Vary
     const inlineRes = await invokeGateway(gateway, {
       host: "westphalia.nameswallet.app",
-      url: "/farewell.pdf",
+      url: "/farewell.pdf?lns-view=inline",
       headers: { "Sec-Fetch-Dest": "iframe" },
     });
     assert.equal(inlineRes.status, 200);
@@ -482,45 +482,30 @@ test("live gateway: pdf host page gets pdf-host CSP, normal page keeps old CSP b
     assert.equal(inlineRes.headers["content-security-policy"], "default-src 'none'; frame-ancestors 'self'");
     assert.doesNotMatch(inlineRes.headers["content-security-policy"], /\bsandbox\b/);
     assert.equal(inlineRes.headers["x-content-type-options"], "nosniff");
-    assert.equal(inlineRes.headers["vary"], "Sec-Fetch-Dest");
+    assert.equal(inlineRes.headers["vary"], undefined);
 
-    // 5. .pdf with Sec-Fetch-Dest: frame -> also inline pdf headers + Vary
-    const frameRes = await invokeGateway(gateway, {
-      host: "westphalia.nameswallet.app",
-      url: "/farewell.pdf",
-      headers: { "Sec-Fetch-Dest": "frame" },
-    });
-    assert.equal(frameRes.status, 200);
-    assert.equal(frameRes.headers["content-type"], "application/pdf");
-    assert.equal(frameRes.headers["content-disposition"], 'inline; filename="farewell.pdf"');
-    assert.equal(frameRes.headers["x-frame-options"], "SAMEORIGIN");
-    assert.equal(frameRes.headers["vary"], "Sec-Fetch-Dest");
+    // 5. Same inline URL with no Sec-Fetch-Dest still answers inline: one URL, one answer (CDN-safe)
+    const inlineNoDest = await invokeGateway(gateway, { host: "westphalia.nameswallet.app", url: "/farewell.pdf?lns-view=inline" });
+    assert.equal(inlineNoDest.headers["content-type"], "application/pdf");
+    assert.equal(inlineNoDest.headers["etag"], inlineRes.headers["etag"]);
 
-    // 6. .pdf without Sec-Fetch-Dest (or top-level document) -> attachment + Vary
-    const attachRes = await invokeGateway(gateway, {
-      host: "westphalia.nameswallet.app",
-      url: "/farewell.pdf",
-    });
-    assert.equal(attachRes.status, 200);
-    assert.deepEqual(attachRes.body, SAMPLE_PDF_BYTES);
-    assert.equal(attachRes.headers["content-type"], "application/octet-stream");
-    assert.equal(attachRes.headers["content-disposition"], 'attachment; filename="farewell.pdf"');
-    assert.equal(attachRes.headers["x-frame-options"], "DENY");
-    assert.equal(attachRes.headers["content-security-policy"], ASSET_HTTP_CSP);
-    assert.equal(attachRes.headers["x-content-type-options"], "nosniff");
-    assert.equal(attachRes.headers["vary"], "Sec-Fetch-Dest");
-    assert.notEqual(inlineRes.headers["etag"], attachRes.headers["etag"]);
+    // 6. The plain .pdf URL is always an attachment, even when fetched as a frame
+    for (const headers of [{}, { "Sec-Fetch-Dest": "iframe" }, { "Sec-Fetch-Dest": "document" }]) {
+      const attachRes = await invokeGateway(gateway, { host: "westphalia.nameswallet.app", url: "/farewell.pdf", headers });
+      assert.equal(attachRes.status, 200);
+      assert.deepEqual(attachRes.body, SAMPLE_PDF_BYTES);
+      assert.equal(attachRes.headers["content-type"], "application/octet-stream");
+      assert.equal(attachRes.headers["content-disposition"], 'attachment; filename="farewell.pdf"');
+      assert.equal(attachRes.headers["x-frame-options"], "DENY");
+      assert.equal(attachRes.headers["content-security-policy"], ASSET_HTTP_CSP);
+      assert.equal(attachRes.headers["x-content-type-options"], "nosniff");
+      assert.equal(attachRes.headers["vary"], undefined);
+      assert.notEqual(inlineRes.headers["etag"], attachRes.headers["etag"]);
+    }
 
-    const docDestRes = await invokeGateway(gateway, {
-      host: "westphalia.nameswallet.app",
-      url: "/farewell.pdf",
-      headers: { "Sec-Fetch-Dest": "document" },
-    });
-    assert.equal(docDestRes.status, 200);
-    assert.equal(docDestRes.headers["content-type"], "application/octet-stream");
-    assert.equal(docDestRes.headers["content-disposition"], 'attachment; filename="farewell.pdf"');
-    assert.equal(docDestRes.headers["x-frame-options"], "DENY");
-    assert.equal(docDestRes.headers["vary"], "Sec-Fetch-Dest");
+    // 7. Any other query on a .pdf is not the inline URL
+    const otherQuery = await invokeGateway(gateway, { host: "westphalia.nameswallet.app", url: "/farewell.pdf?lns-view=inline&x=1" });
+    assert.equal(otherQuery.headers["content-type"], "application/octet-stream");
   } finally {
     await gateway.close();
   }

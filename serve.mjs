@@ -729,11 +729,14 @@ function safeLezDispositionFilename(rawFilename, fallbackExt) {
   return clean;
 }
 
-function isFrameFetchDest(req) {
-  const raw = req?.headers?.["sec-fetch-dest"];
-  const val = Array.isArray(raw) ? raw[0] : raw;
-  const norm = String(val || "").trim().toLowerCase();
-  return norm === "iframe" || norm === "frame";
+// A host page's PDF frame asks for `<file>.pdf?lns-view=inline` (the sanitizer writes that src). That URL always
+// answers inline and the plain `.pdf` URL always answers as an attachment, so each URL has exactly one answer and
+// a CDN cache (which ignores `Vary`) can never hand one variant to the other request.
+export const PDF_INLINE_QUERY = "lns-view=inline";
+function isInlinePdfRequest(req) {
+  const raw = String(req?.url || "").split("#")[0];
+  const q = raw.indexOf("?");
+  return q !== -1 && raw.slice(q + 1) === PDF_INLINE_QUERY;
 }
 
 function safeDecodeRequestPath(rawUrl) {
@@ -1952,7 +1955,7 @@ ${size ? `<meta property="og:image:width" content="${size[0]}">\n<meta property=
       : servedTypeForPath(sitePath);
     const kind = served.kind;
     const isSitePdf = allowInlinePdf && !forceHtml && extname(String(sitePath || "")).toLowerCase() === ".pdf";
-    const isInlinePdf = isSitePdf && isFrameFetchDest(req);
+    const isInlinePdf = isSitePdf && isInlinePdfRequest(req);
     let isDownload = served.download;
     let outContentType = served.contentType;
     let csp = ASSET_HTTP_CSP;
@@ -2018,9 +2021,6 @@ ${size ? `<meta property="og:image:width" content="${size[0]}">\n<meta property=
     applySecurityHeaders(res, { allowIndex, csp, allowCors, frameOptions });
     res.setHeader("Cache-Control", cacheControl);
     res.setHeader("ETag", etag);
-    if (isSitePdf) {
-      res.setHeader("Vary", "Sec-Fetch-Dest");
-    }
 
     if (ifNoneMatchMatches(req.headers["if-none-match"], etag)) {
       res.statusCode = 304;
