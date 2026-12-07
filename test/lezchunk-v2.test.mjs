@@ -311,3 +311,23 @@ test("program list: any listed program is accepted; pieces must be on the manife
   const mixed = chain.upload(original, { program: LEZ_CHUNK_PROGRAM, pieceProgram: OTHER_PROGRAM });
   await assert.rejects(fetchLezChunkFile(RPC, mixed, { programs, fetchImpl: chain.fetchImpl }), /another program/);
 });
+
+test("zstd window limit (2^23): a level-19 streamed frame decodes; a frame declaring a bigger window is refused", async () => {
+  const stream = (src, params) =>
+    new Promise((resolve) => {
+      const z = zlib.createZstdCompress({ params });
+      const out = [];
+      z.on("data", (c) => out.push(c));
+      z.on("end", () => resolve(Buffer.concat(out)));
+      z.end(src);
+    });
+  const chain = fakeChain();
+  const original = Buffer.from("small file, streamed without a pledged size\n".repeat(50));
+  // Streaming with no pledged size declares the level's window (2^23 at level 19), not the file's size.
+  const ok = await stream(original, { [zlib.constants.ZSTD_c_compressionLevel]: 19 });
+  const cidOk = chain.upload(original, { encoding: ENCODING_ZSTD, stored: ok });
+  assert.ok((await fetchLezChunkFile(RPC, cidOk, { fetchImpl: chain.fetchImpl })).bytes.equals(original));
+  const wide = await stream(original, { [zlib.constants.ZSTD_c_windowLog]: 27 });
+  const cidWide = chain.upload(original, { encoding: ENCODING_ZSTD, stored: wide });
+  await assert.rejects(fetchLezChunkFile(RPC, cidWide, { fetchImpl: chain.fetchImpl }), /zstd decompression failed/);
+});

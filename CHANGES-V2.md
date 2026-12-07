@@ -26,7 +26,7 @@ The gateway uses Node's built-in `zlib.zstdDecompress`, so there is no new depen
 
 ## Test
 
-`npm test`: 169 of 169 pass (155 existing and 14 new).
+`npm test`: 170 of 170 pass (155 existing and 15 new).
 
 The new gateway test fails on the old reader. It runs v2 files through `/.lez/<cid>`, a single-file name and a folder site.
 
@@ -35,8 +35,13 @@ Live read-only check on the testnet RPC, before and after the change: all 9 v1 f
 ## Known limits
 
 - The gateway keeps its 8 MiB cap for both the stored and the original size. The spec allows up to 4 GiB.
-- Node accepts some zstd streams that the Rust reader may refuse: trailing bytes after the frame, and several frames. The size and SHA-256 checks still hold.
+- The zstd window is limited to 2^23 (8 MiB). That covers every stream the uploader writes (level 19), but a valid frame that declares a bigger window (for example `--long`) is refused. The spec says readers accept any valid zstd stream; this limit is the gateway's memory guard.
+- Trailing bytes after the zstd frame: Node ignores them, while the Rust reader may refuse them. The output is still checked for size and SHA-256.
+- Several zstd frames: Node decodes only the first, so the gateway refuses such a file on the size check. The Rust reader may accept it.
+- Share cards (`/.lez/<cid>/card.jpg`) have no v2 test. They run through the unchanged `serve.mjs` on the same verified bytes.
 
 ## Still to do
 
-Add the v2 program id at the `TODO(chunk-v2)` line after it is deployed, then release and deploy.
+- Add the v2 program id at the `TODO(chunk-v2)` line after it is deployed.
+- Read a real v2 file live from the testnet. No test here sends a ~459 KB piece transaction through the public RPC, and the 15 s per-call timeout was set for 64 KiB pieces (roykeane at 4.5 MB took 9.6 to 18.5 s in total).
+- Release and deploy.
