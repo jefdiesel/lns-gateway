@@ -18,6 +18,20 @@ export const GATEWAY_CSP = [
   "base-uri 'none'",
 ].join("; ");
 
+export const GATEWAY_PDF_HOST_CSP = [
+  "default-src 'none'",
+  "style-src 'self' 'unsafe-inline'",
+  "img-src 'self' data:",
+  "font-src 'self' data:",
+  "media-src 'self'",
+  "script-src 'none'",
+  "connect-src 'none'",
+  "object-src 'none'",
+  "frame-src 'self'",
+  "form-action 'none'",
+  "base-uri 'none'",
+].join("; ");
+
 export const GATEWAY_HTTP_CSP = [
   "default-src 'none'",
   "style-src 'self' 'unsafe-inline'",
@@ -32,6 +46,21 @@ export const GATEWAY_HTTP_CSP = [
   "form-action 'none'",
   "base-uri 'none'",
   "sandbox allow-downloads",
+].join("; ");
+
+export const GATEWAY_PDF_HOST_HTTP_CSP = [
+  "default-src 'none'",
+  "style-src 'self' 'unsafe-inline'",
+  "img-src 'self' data:",
+  "font-src 'self' data:",
+  "media-src 'self'",
+  "script-src 'none'",
+  "connect-src 'none'",
+  "object-src 'none'",
+  "frame-src 'self'",
+  "frame-ancestors 'none'",
+  "form-action 'none'",
+  "base-uri 'none'",
 ].join("; ");
 
 export const REFUSED_ACTIVE_EXTENSIONS = new Set([
@@ -99,6 +128,9 @@ function isForbiddenAttr(name) {
   return name.startsWith("on") || FORBIDDEN_ATTRS.has(name);
 }
 const ALLOWED_LINK_REL_TOKENS = new Set(["stylesheet", "icon", "shortcut"]);
+const ALLOWED_IFRAME_ATTRS = new Set(["src", "title", "class", "width", "height", "loading"]);
+const IFRAME_CTRL_RE = /[\x00-\x1f\x7f-\x9f]/;
+export const MAX_PDF_IFRAMES = 4;
 const BENIGN_XML_DECL_RE =
   /^<\?xml\s+version=["']1\.[01]["'](?:\s+encoding=["'][A-Za-z0-9._-]+["'])?(?:\s+standalone=["'](?:yes|no)["'])?\s*\?>$/i;
 
@@ -320,7 +352,7 @@ function decodeCssEscapes(css) {
  * Bumped whenever sanitizer output changes for the same input; part of the ETag of every sanitized response, so a
  * revalidating CDN or browser picks up the new output instead of a 304 for the old one.
  */
-export const SANITIZER_REVISION = "s4"; // s4 (2026-11-28): accessible banner (region, focus ring, rem text, invisible-copy spacer)
+export const SANITIZER_REVISION = "s5"; // s5 (2026-12-07): allow verified same-site PDF iframes (pdf host pages)
 
 /** Name of the cascade layer the gateway declares first; user CSS can never use or join it. */
 export const PROTECT_LAYER = "lns-gateway-protect";
@@ -1352,10 +1384,119 @@ export function buildHeaderBar({ name, hash, source, verified = true, urlMode = 
   );
 }
 
+/**
+ * Validates `<iframe src="REL">` for a same-site PDF and resolves it to a normalized decoded site path
+ * (e.g. `"/farewell.pdf"`), or returns `null` if rejected.
+ * Rules: non-empty, no control chars, no backslash, no query (`?`) or fragment (`#`), no scheme (`:`),
+ * no `//`, no `..` (raw or percent-decoded), ends in `.pdf` (case-insensitive).
+ */
+function parseSafePdfIframePath(rawSrc, sitePath = "/") {
+  const trimmed = String(rawSrc ?? "").trim();
+  if (!trimmed) return null;
+  if (IFRAME_CTRL_RE.test(trimmed)) return null;
+  if (trimmed.includes("\\") || trimmed.includes("?") || trimmed.includes("#")) return null;
+  if (trimmed.includes("//") || trimmed.includes("..") || trimmed.includes(":")) return null;
+  if (!/\.pdf$/i.test(trimmed)) return null;
+
+  const isRootRel = trimmed.startsWith("/");
+  const rawSegs = (isRootRel ? trimmed.slice(1) : trimmed).split("/");
+  const decodedSegs = [];
+  for (const seg of rawSegs) {
+    if (!seg) return null;
+    let decoded;
+    try {
+      decoded = decodeURIComponent(seg);
+    } catch {
+      return null;
+    }
+    if (
+      !decoded ||
+      decoded === ".." ||
+      decoded.includes("..") ||
+      decoded.includes("/") ||
+      decoded.includes("\\") ||
+      decoded.includes("?") ||
+      decoded.includes("#") ||
+      IFRAME_CTRL_RE.test(decoded)
+    ) {
+      return null;
+    }
+    decodedSegs.push(decoded);
+  }
+  if (decodedSegs.length === 0) return null;
+  const decodedRel = (isRootRel ? "/" : "") + decodedSegs.join("/");
+  let resolved;
+  try {
+    resolved = resolveSiteRelative(decodedRel, sitePath);
+  } catch {
+    return null;
+  }
+  if (!resolved || !resolved.startsWith("/") || resolved.includes("..") || resolved.includes("//")) return null;
+  if (!/\.pdf$/i.test(resolved)) return null;
+  return resolved;
+}
+
+/**
+ * Extracts candidate same-site `.pdf` paths from `<iframe src="...">` tags in raw HTML so the live gateway
+ * can prefetch any uncached `lns-links/1` subfolders before running `sanitizeHtmlWithMeta`.
+ */
+export function extractCandidatePdfIframePaths(rawHtml, sitePath = "/", maxCandidates = 16) {
+  const src = String(rawHtml ?? "");
+  if (!/<iframe(?=[\s/>])/i.test(src)) return [];
+  const out = [];
+  const seen = new Set();
+  let i = 0;
+  while (i < src.length && out.length < maxCandidates) {
+    const lt = src.indexOf("<", i);
+    if (lt === -1) break;
+    if (src.startsWith("<!--", lt)) {
+      const endC = src.indexOf("-->", lt + 4);
+      i = endC === -1 ? src.length : endC + 3;
+      continue;
+    }
+    if (!/[a-zA-Z]/.test(src[lt + 1] || "")) {
+      i = lt + 1;
+      continue;
+    }
+    const end = findTagEnd(src, lt + 1);
+    if (end === -1) break;
+    const rawInside = src.slice(lt + 1, end);
+    const nameMatch = rawInside.match(/^([a-zA-Z][a-zA-Z0-9:-]*)/);
+    const tagName = nameMatch[1].toLowerCase();
+    const selfClose = rawInside.trimEnd().endsWith("/");
+    if (tagName === "iframe") {
+      const attrPart = rawInside.slice(nameMatch[0].length, selfClose ? rawInside.lastIndexOf("/") : undefined);
+      const attrs = parseAttrs(attrPart);
+      const resolved = parseSafePdfIframePath(getAttrValue(attrs, "src"), sitePath);
+      if (resolved && !seen.has(resolved)) {
+        seen.add(resolved);
+        out.push(resolved);
+      }
+      const closing = selfClose ? null : findClosingTag(src, end + 1, "iframe");
+      i = selfClose ? end + 1 : closing ? closing.end : src.length;
+      continue;
+    }
+    if (DROP_WITH_BODY.has(tagName) || tagName === "style" || tagName === "title") {
+      const closing = selfClose ? null : findClosingTag(src, end + 1, tagName);
+      i = selfClose ? end + 1 : closing ? closing.end : src.length;
+      continue;
+    }
+    i = end + 1;
+  }
+  return out;
+}
+
 function sanitizeHtmlBody(
   rawHtml,
   currentName,
-  { resolveCidUrl = null, sitePath = "/", urlMode = "path", gatewayDomain = "", resolveAssetUrl = null } = {},
+  {
+    resolveCidUrl = null,
+    sitePath = "/",
+    urlMode = "path",
+    gatewayDomain = "",
+    resolveAssetUrl = null,
+    hasSiteFile = null,
+  } = {},
 ) {
   const src = String(rawHtml ?? "");
   // The page's own <html>/<head>/<body> tags are never emitted: sanitizeHtml writes the document skeleton itself and
@@ -1368,6 +1509,7 @@ function sanitizeHtmlBody(
   let inHead = true;
   let htmlAttrs = null;
   let bodyAttrs = null;
+  let pdfIframeCount = 0;
   let i = 0;
   const emitHeadable = (s) => {
     if (inHead) head += s;
@@ -1457,6 +1599,46 @@ function sanitizeHtmlBody(
 
     if (tagName === "plaintext") {
       i = src.length;
+      continue;
+    }
+
+    if (tagName === "iframe") {
+      const closing = selfClose ? null : findClosingTag(src, end + 1, "iframe");
+      i = selfClose ? end + 1 : closing ? closing.end : src.length;
+      if (pdfIframeCount >= MAX_PDF_IFRAMES || typeof hasSiteFile !== "function") {
+        continue;
+      }
+      const iframeAttrs = parseAttrs(attrPart);
+      const dedup = [];
+      const seenIframe = new Set();
+      for (const attr of iframeAttrs) {
+        if (seenIframe.has(attr.name)) continue;
+        seenIframe.add(attr.name);
+        dedup.push(attr);
+      }
+      const rawSrc = getAttrValue(dedup, "src");
+      const resolvedPdf = parseSafePdfIframePath(rawSrc, sitePath);
+      if (!resolvedPdf || !hasSiteFile(resolvedPdf)) {
+        continue;
+      }
+      const canonicalPdf = canonicalizePathString(resolvedPdf);
+      const outSrc =
+        urlMode === "subdomain"
+          ? canonicalPdf
+          : currentName
+            ? `/lns/${currentName}${canonicalPdf}`
+            : canonicalPdf;
+      const cleanIframe = [];
+      for (const attr of dedup) {
+        if (!ALLOWED_IFRAME_ATTRS.has(attr.name)) continue;
+        if (attr.name === "src") {
+          cleanIframe.push({ name: "src", value: outSrc, hasValue: true });
+        } else {
+          cleanIframe.push(attr);
+        }
+      }
+      pdfIframeCount += 1;
+      emitBody(`<iframe${serializeAttrs(cleanIframe)}></iframe>`);
       continue;
     }
 
@@ -1757,16 +1939,16 @@ function sanitizeHtmlBody(
     i = end + 1;
   }
 
-  return { head, body: out, htmlAttrs: htmlAttrs || [], bodyAttrs: bodyAttrs || [] };
+  return { head, body: out, htmlAttrs: htmlAttrs || [], bodyAttrs: bodyAttrs || [], pdfIframeCount };
 }
 
 /**
- * Sanitizes an HTML document for static serving (`/lns/<name>/` in `"path"` mode or
- * `https://<name>.<gatewayDomain>/` in `"subdomain"` mode),
- * and wraps it in a gateway-made skeleton: protection layer, strict CSP + no-referrer meta tags and the page's own
- * head items in `<head>`, then the verification header bar as the first child of `<body>`.
+ * Sanitizes an HTML document and returns `{ html, pdfHost, pdfIframeCount }`.
+ * When one or more verified same-site `.pdf` `<iframe>` elements survive (up to `MAX_PDF_IFRAMES`),
+ * `pdfHost` is `true` and the `<meta http-equiv="Content-Security-Policy">` uses `GATEWAY_PDF_HOST_CSP`
+ * (`frame-src 'self'`). All other pages use `GATEWAY_CSP` verbatim.
  */
-export function sanitizeHtml(
+export function sanitizeHtmlWithMeta(
   rawHtml,
   {
     name,
@@ -1778,6 +1960,7 @@ export function sanitizeHtml(
     urlMode = "path",
     gatewayDomain = "",
     resolveAssetUrl = null,
+    hasSiteFile = null,
     abuseUrl = "",
   },
 ) {
@@ -1787,9 +1970,12 @@ export function sanitizeHtml(
     urlMode,
     gatewayDomain,
     resolveAssetUrl,
+    hasSiteFile,
   });
+  const pdfHost = parsed.pdfIframeCount > 0;
+  const metaCsp = pdfHost ? GATEWAY_PDF_HOST_CSP : GATEWAY_CSP;
   const metaBlock =
-    `<meta http-equiv="Content-Security-Policy" content="${escapeAttr(GATEWAY_CSP)}">` +
+    `<meta http-equiv="Content-Security-Policy" content="${escapeAttr(metaCsp)}">` +
     `<meta name="referrer" content="no-referrer">` +
     `<meta name="viewport" content="width=device-width, initial-scale=1">`;
   const bar = buildHeaderBar({ name, hash, source, verified, urlMode, abuseUrl });
@@ -1797,10 +1983,20 @@ export function sanitizeHtml(
 
   // One gateway-made skeleton for every page: the protection layer is the first stylesheet, the CSP comes before
   // any page markup, and the banner is the first child of <body>, so no page element can ever enclose it.
-  return (
+  const html =
     `<!doctype html><html${serializeAttrs(parsed.htmlAttrs)}><head>${protect}<meta charset="utf-8">${metaBlock}` +
-    `${parsed.head}</head><body${serializeAttrs(parsed.bodyAttrs)}>${bar}\n${parsed.body}</body></html>`
-  );
+    `${parsed.head}</head><body${serializeAttrs(parsed.bodyAttrs)}>${bar}\n${parsed.body}</body></html>`;
+  return { html, pdfHost, pdfIframeCount: parsed.pdfIframeCount };
+}
+
+/**
+ * Sanitizes an HTML document for static serving (`/lns/<name>/` in `"path"` mode or
+ * `https://<name>.<gatewayDomain>/` in `"subdomain"` mode),
+ * and wraps it in a gateway-made skeleton: protection layer, strict CSP + no-referrer meta tags and the page's own
+ * head items in `<head>`, then the verification header bar as the first child of `<body>`.
+ */
+export function sanitizeHtml(rawHtml, options) {
+  return sanitizeHtmlWithMeta(rawHtml, options).html;
 }
 
 /**

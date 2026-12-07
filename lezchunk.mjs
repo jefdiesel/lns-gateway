@@ -173,8 +173,8 @@ export function merkleRoot(pieces) {
 }
 
 /** getTransaction(hash) on `rpc`, checked against its hash; returns the root call. */
-async function fetchTx(rpc, hash, { signal, timeoutMs }) {
-  const res = await fetch(rpc, {
+async function fetchTx(rpc, hash, { signal, timeoutMs, fetchImpl = fetch }) {
+  const res = await fetchImpl(rpc, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "getTransaction", params: [hash] }),
@@ -195,10 +195,10 @@ async function fetchTx(rpc, hash, { signal, timeoutMs }) {
  * Reads and checks the file a lez-chunk CID names. Returns { bytes, mime, filename, fileSha256 (hex),
  * manifestHash }. Throws on any failed check; nothing unchecked is returned.
  */
-export async function fetchLezChunkFile(rpc, cid, { program = LEZ_CHUNK_PROGRAM, signal = null, timeoutMs = 15000, parallel = 4 } = {}) {
+export async function fetchLezChunkFile(rpc, cid, { program = LEZ_CHUNK_PROGRAM, signal = null, timeoutMs = 15000, parallel = 4, fetchImpl = fetch } = {}) {
   const manifestHash = lezChunkHashFromCid(cid);
   if (!manifestHash) throw new Error("not a lez-chunk CID");
-  const m0 = await fetchTx(rpc, manifestHash, { signal, timeoutMs });
+  const m0 = await fetchTx(rpc, manifestHash, { signal, timeoutMs, fetchImpl });
   if (m0.program !== program) throw new Error(`manifest was sent to ${m0.program}, not the lez-chunk program`);
   const m = decodeInstruction(m0.message);
   if (m.kind !== "manifest") throw new Error("the CID names a piece, not a manifest");
@@ -207,7 +207,7 @@ export async function fetchLezChunkFile(rpc, cid, { program = LEZ_CHUNK_PROGRAM,
   const worker = async () => {
     while (next < m.total) {
       const i = next++;
-      const call = await fetchTx(rpc, m.pieceTxs[i], { signal, timeoutMs });
+      const call = await fetchTx(rpc, m.pieceTxs[i], { signal, timeoutMs, fetchImpl });
       if (call.program !== program) throw new Error(`piece ${i} was sent to another program`);
       const p = decodeInstruction(call.message);
       if (p.kind !== "piece" || p.index !== i || p.total !== m.total || !p.root.equals(m.root)) throw new Error(`piece ${i} does not belong to this file`);

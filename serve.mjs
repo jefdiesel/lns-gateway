@@ -49,11 +49,13 @@ import { purgeGatewayHost } from "./purge.mjs";
 import { parseGatewayHost } from "./reserved.mjs";
 import {
   escapeHtml,
+  extractCandidatePdfIframePaths,
   GATEWAY_HTTP_CSP,
+  GATEWAY_PDF_HOST_HTTP_CSP,
   REFUSED_ACTIVE_EXTENSIONS,
   REFUSED_ACTIVE_MIMES,
   sanitizeCss,
-  sanitizeHtml,
+  sanitizeHtmlWithMeta,
   SANITIZER_REVISION,
   sanitizeSvg,
 } from "./sanitize.mjs";
@@ -72,6 +74,7 @@ export const PERMISSIONS_POLICY =
 export const ASSET_HTTP_CSP = "default-src 'none'; frame-ancestors 'none'; sandbox";
 export const SVG_HTTP_CSP =
   "default-src 'none'; style-src 'unsafe-inline'; img-src 'none'; script-src 'none'; frame-ancestors 'none'; sandbox";
+export const PDF_INLINE_HTTP_CSP = "default-src 'none'; frame-ancestors 'self'";
 
 export const CACHE_CONTROL_IMMUTABLE = "public, max-age=31536000, immutable";
 export const CACHE_CONTROL_SHORT = "public, max-age=60, s-maxage=120, stale-while-revalidate=300, stale-if-error=86400";
@@ -636,12 +639,15 @@ function sendNoSitePage(req, res) {
   }
 }
 
-function applySecurityHeaders(res, { allowIndex = false, csp = GATEWAY_HTTP_CSP, allowCors = false } = {}) {
+function applySecurityHeaders(
+  res,
+  { allowIndex = false, csp = GATEWAY_HTTP_CSP, allowCors = false, frameOptions = "DENY" } = {},
+) {
   res.setHeader("Content-Security-Policy", csp);
   res.setHeader("X-Content-Type-Options", "nosniff");
   res.setHeader("Strict-Transport-Security", "max-age=31536000; includeSubDomains");
   res.setHeader("Referrer-Policy", "no-referrer");
-  res.setHeader("X-Frame-Options", "DENY");
+  res.setHeader("X-Frame-Options", frameOptions);
   res.setHeader("Cross-Origin-Opener-Policy", "same-origin");
   res.setHeader("Permissions-Policy", PERMISSIONS_POLICY);
   if (!allowIndex) {
@@ -707,6 +713,27 @@ function safeDispositionFilename(sitePath) {
   const base = basename(String(sitePath || "download"));
   const clean = base.replace(/[^\x20-\x7e]|["\\;]/g, "_").trim();
   return clean || "download";
+}
+
+function safeLezDispositionFilename(rawFilename, fallbackExt) {
+  const fallback = `file${fallbackExt || ".bin"}`;
+  const raw = String(rawFilename || "").trim();
+  if (!raw) return fallback;
+  const base = basename(raw.replace(/\\/g, "/"));
+  if (!base || base === "." || base === ".." || base.startsWith(".")) return fallback;
+  const clean = base.replace(/[^\x20-\x7e]|["\\;/]/g, "_").trim();
+  if (!clean || clean === "." || clean === ".." || clean.startsWith(".")) return fallback;
+  if (fallbackExt === ".pdf" && !/\.pdf$/i.test(clean)) {
+    return `${clean}.pdf`;
+  }
+  return clean;
+}
+
+function isFrameFetchDest(req) {
+  const raw = req?.headers?.["sec-fetch-dest"];
+  const val = Array.isArray(raw) ? raw[0] : raw;
+  const norm = String(val || "").trim().toLowerCase();
+  return norm === "iframe" || norm === "frame";
 }
 
 function safeDecodeRequestPath(rawUrl) {
@@ -801,7 +828,7 @@ export function createGatewayHandler({
   const renderCache = new ByteBoundedLruCache({
     maxBytes: config.renderCacheMaxBytes,
     maxEntries: config.renderCacheMaxEntries,
-    sizeOf: (buf) => Math.max(buf?.length ?? 0, 256),
+    sizeOf: (entry) => Math.max(entry?.bytes?.length ?? entry?.length ?? 0, 256),
   });
   const pendingPurges = new Set();
 
@@ -974,11 +1001,11 @@ export function createGatewayHandler({
 
   /** Serves the file a lez-chunk CID names, verified, with its own type (lezchunk.mjs checks every byte). */
   async function serveLezFile(req, res, name, cid, cacheControl = CACHE_CONTROL_IMMUTABLE) {
-        let file = lezFileCache.get(cid);
+    let file = lezFileCache.get(cid);
     if (!file) {
       file = await lezFileSingleFlight.run(`lezfile:${cid}`, async () => {
         try {
-          return await fetchLezChunkFile(config.sequencer, cid);
+          return await fetchLezChunkFile(config.sequencer, cid, { fetchImpl });
         } catch (err) {
           throw new GatewayError(502, "File failed its check on LEZ", `This file on LEZ failed its check: ${err && err.message ? err.message : err}`);
         }
@@ -998,6 +1025,8 @@ export function createGatewayHandler({
       fileSha256: file.fileSha256,
       source: "lez-chunk",
       sitePath: "/file" + ext,
+      dispositionFilename: safeLezDispositionFilename(file.filename, ext),
+      allowInlinePdf: false,
       rawBytes: file.bytes,
       allowIndex: false,
       cacheControl,
@@ -1187,7 +1216,7 @@ ${size ? `<meta property="og:image:width" content="${size[0]}">\n<meta property=
     if (lezChunkHashFromCid(cid)) {
       let file;
       try {
-        file = await fetchLezChunkFile(config.sequencer, cid, { signal });
+        file = await fetchLezChunkFile(config.sequencer, cid, { signal, fetchImpl });
       } catch (err) {
         if (signal.aborted) throw signal.reason ?? err;
         throw new GatewayError(502, "File failed its check on LEZ", `A file of this site on LEZ failed its check: ${err && err.message ? err.message : err}`, {
@@ -1421,7 +1450,7 @@ ${size ? `<meta property="og:image:width" content="${size[0]}">\n<meta property=
         }
         let file;
         try {
-          file = await fetchLezChunkFile(config.sequencer, record.cid);
+          file = await fetchLezChunkFile(config.sequencer, record.cid, { fetchImpl });
         } catch (err) {
           throw new GatewayError(502, "File failed its check on LEZ", `This site's file on LEZ failed its check: ${err && err.message ? err.message : err}`);
         }
@@ -1855,7 +1884,44 @@ ${size ? `<meta property="og:image:width" content="${size[0]}">\n<meta property=
       return mappedPath || null;
     };
 
-    return { resolveAssetUrl, resolveCidUrl };
+    // True only when cleanSitePath resolves via the site's verified manifest or links tree to a non-blocked file.
+    const hasSiteFile = (cleanSitePath) => {
+      if (typeof cleanSitePath !== "string" || !cleanSitePath.startsWith("/")) return false;
+      if (rootState.kind === "manifest") {
+        if (!Object.prototype.hasOwnProperty.call(rootState.manifest.files, cleanSitePath)) return false;
+        const entry = rootState.manifest.files[cleanSitePath];
+        if (!entry || !entry.sha256 || !SHA256_RE.test(entry.sha256)) return false;
+        if (blocklist.isHashBlocked(entry.sha256.toLowerCase()).blocked) return false;
+        return true;
+      }
+      if (rootState.kind === "links") {
+        const res = resolveLinksSync(
+          rootState.rootList,
+          cleanSitePath,
+          (_dirCid, dirSha) => {
+            const exp = typeof dirSha === "string" ? dirSha.trim().toLowerCase() : "";
+            if (!SHA256_RE.test(exp)) return { ok: false, error: "unpinned" };
+            if (blocklist.isHashBlocked(exp).blocked) return { ok: false, error: "blocked" };
+            const hit = folderCache.get(exp);
+            if (!hit) return { ok: false, error: "uncached" };
+            return { ok: true, list: hit.list, sha256: hit.sha256 };
+          },
+        );
+        return Boolean(
+          res.ok &&
+            res.foldersVerified &&
+            res.resolvedPath === cleanSitePath &&
+            res.entry &&
+            res.entry.kind === "file" &&
+            res.entry.sha256 &&
+            SHA256_RE.test(res.entry.sha256) &&
+            !blocklist.isHashBlocked(res.entry.sha256.toLowerCase()).blocked,
+        );
+      }
+      return false;
+    };
+
+    return { resolveAssetUrl, resolveCidUrl, hasSiteFile };
   }
 
   function sendContentResponse(
@@ -1872,8 +1938,11 @@ ${size ? `<meta property="og:image:width" content="${size[0]}">\n<meta property=
       cacheControl,
       etag,
       forceHtml = false,
+      allowInlinePdf = false,
+      dispositionFilename = null,
       resolveCidUrl = null,
       resolveAssetUrl = null,
+      hasSiteFile = null,
     },
   ) {
     assertNotRefusedActiveAsset(sitePath);
@@ -1882,9 +1951,12 @@ ${size ? `<meta property="og:image:width" content="${size[0]}">\n<meta property=
       ? { contentType: "text/html; charset=utf-8", kind: "html", download: false, allowCors: false }
       : servedTypeForPath(sitePath);
     const kind = served.kind;
-    const isDownload = served.download;
+    const isSitePdf = allowInlinePdf && !forceHtml && extname(String(sitePath || "")).toLowerCase() === ".pdf";
+    const isInlinePdf = isSitePdf && isFrameFetchDest(req);
+    let isDownload = served.download;
     let outContentType = served.contentType;
     let csp = ASSET_HTTP_CSP;
+    let frameOptions = "DENY";
     let allowCors = served.allowCors;
 
     if (kind === "html") {
@@ -1899,16 +1971,56 @@ ${size ? `<meta property="og:image:width" content="${size[0]}">\n<meta property=
       outContentType = "image/svg+xml; charset=utf-8";
       csp = SVG_HTTP_CSP;
       allowCors = true;
+    } else if (isInlinePdf) {
+      outContentType = "application/pdf";
+      csp = PDF_INLINE_HTTP_CSP;
+      frameOptions = "SAMEORIGIN";
+      isDownload = false;
+      allowCors = false;
     }
 
     // Sanitized output changes when the sanitizer does, even for the same source bytes: tag the ETag with the
     // sanitizer revision so CDN / browser revalidation after a gateway upgrade gets the new body, not a 304.
     if (kind === "html" || kind === "css" || kind === "svg") {
       etag = /"$/.test(etag) ? `${etag.slice(0, -1)}-${SANITIZER_REVISION}"` : `${etag}-${SANITIZER_REVISION}`;
+    } else if (isInlinePdf) {
+      etag = /"$/.test(etag) ? `${etag.slice(0, -1)}-inline"` : `${etag}-inline`;
     }
-    applySecurityHeaders(res, { allowIndex, csp, allowCors });
+
+    let outBytes;
+    if (kind === "html") {
+      const renderKey = `html:${name}:${rootSha256}:${fileSha256}:${source}:${forceHtml ? 1 : 0}:${sitePath}`;
+      let cachedRender = renderCache.get(renderKey);
+      if (!cachedRender) {
+        const text = new TextDecoder("utf-8", { fatal: false }).decode(rawBytes);
+        const sanitized = sanitizeHtmlWithMeta(text, {
+          name,
+          hash: rootSha256,
+          source,
+          sitePath,
+          verified: true,
+          urlMode: "subdomain",
+          gatewayDomain: config.domain,
+          abuseUrl: config.abuseUrl,
+          resolveCidUrl,
+          resolveAssetUrl,
+          hasSiteFile,
+        });
+        cachedRender = { bytes: Buffer.from(sanitized.html, "utf-8"), pdfHost: sanitized.pdfHost };
+        renderCache.set(renderKey, cachedRender);
+      }
+      outBytes = cachedRender.bytes;
+      if (cachedRender.pdfHost) {
+        csp = GATEWAY_PDF_HOST_HTTP_CSP;
+      }
+    }
+
+    applySecurityHeaders(res, { allowIndex, csp, allowCors, frameOptions });
     res.setHeader("Cache-Control", cacheControl);
     res.setHeader("ETag", etag);
+    if (isSitePdf) {
+      res.setHeader("Vary", "Sec-Fetch-Dest");
+    }
 
     if (ifNoneMatchMatches(req.headers["if-none-match"], etag)) {
       res.statusCode = 304;
@@ -1916,57 +2028,41 @@ ${size ? `<meta property="og:image:width" content="${size[0]}">\n<meta property=
       return;
     }
 
-    let outBytes;
-    if (kind === "html" || kind === "css" || kind === "svg") {
-      const renderKey =
-        kind === "html"
-          ? `html:${name}:${rootSha256}:${fileSha256}:${source}:${forceHtml ? 1 : 0}:${sitePath}`
-          : `${kind}:${name}:${rootSha256}:${fileSha256}:${sitePath}`;
+    if (kind === "css" || kind === "svg") {
+      const renderKey = `${kind}:${name}:${rootSha256}:${fileSha256}:${sitePath}`;
       const cachedRender = renderCache.get(renderKey);
       if (cachedRender) {
-        outBytes = cachedRender;
+        outBytes = Buffer.isBuffer(cachedRender) ? cachedRender : cachedRender.bytes;
       } else {
         const text = new TextDecoder("utf-8", { fatal: false }).decode(rawBytes);
-        let safeText;
-        if (kind === "html") {
-          safeText = sanitizeHtml(text, {
-            name,
-            hash: rootSha256,
-            source,
-            sitePath,
-            verified: true,
-            urlMode: "subdomain",
-            gatewayDomain: config.domain,
-            abuseUrl: config.abuseUrl,
-            resolveCidUrl,
-            resolveAssetUrl,
-          });
-        } else if (kind === "css") {
-          safeText = sanitizeCss(text, name, {
-            sitePath,
-            urlMode: "subdomain",
-            resolveCidUrl,
-            resolveAssetUrl,
-          });
-        } else {
-          safeText = sanitizeSvg(text, name, {
-            sitePath,
-            urlMode: "subdomain",
-            gatewayDomain: config.domain,
-            resolveCidUrl,
-            resolveAssetUrl,
-          });
-        }
+        const safeText =
+          kind === "css"
+            ? sanitizeCss(text, name, {
+                sitePath,
+                urlMode: "subdomain",
+                resolveCidUrl,
+                resolveAssetUrl,
+              })
+            : sanitizeSvg(text, name, {
+                sitePath,
+                urlMode: "subdomain",
+                gatewayDomain: config.domain,
+                resolveCidUrl,
+                resolveAssetUrl,
+              });
         outBytes = Buffer.from(safeText, "utf-8");
         renderCache.set(renderKey, outBytes);
       }
-    } else {
+    } else if (kind !== "html") {
       outBytes = Buffer.isBuffer(rawBytes) ? rawBytes : Buffer.from(rawBytes);
     }
 
     res.setHeader("Content-Type", outContentType);
-    if (isDownload) {
-      res.setHeader("Content-Disposition", `attachment; filename="${safeDispositionFilename(sitePath)}"`);
+    const filename = dispositionFilename || safeDispositionFilename(sitePath);
+    if (isInlinePdf) {
+      res.setHeader("Content-Disposition", `inline; filename="${filename}"`);
+    } else if (isDownload) {
+      res.setHeader("Content-Disposition", `attachment; filename="${filename}"`);
     }
     if (kind !== "html" && kind !== "css" && kind !== "svg") {
       // Unmodified, already hash-verified bytes: byte ranges (media seeking) are cut from this verified copy.
@@ -2165,7 +2261,7 @@ ${size ? `<meta property="og:image:width" content="${size[0]}">\n<meta property=
         }
         let file = lezFileCache.get(cid);
         if (!file) {
-          file = await lezFileSingleFlight.run(`lezfile:${cid}`, () => fetchLezChunkFile(config.sequencer, cid));
+          file = await lezFileSingleFlight.run(`lezfile:${cid}`, () => fetchLezChunkFile(config.sequencer, cid, { fetchImpl }));
           lezFileCache.set(cid, file);
         }
         const jpeg = await lezCardJpeg(cid, file);
@@ -2216,7 +2312,7 @@ ${size ? `<meta property="og:image:width" content="${size[0]}">\n<meta property=
         if (cleanRoot === "/" || cleanRoot === "/index.html") {
           const peek = lezFileCache.get(lezCid) || (await lezFileSingleFlight.run(`lezfile:${lezCid}`, async () => {
             try {
-              return await fetchLezChunkFile(config.sequencer, lezCid);
+              return await fetchLezChunkFile(config.sequencer, lezCid, { fetchImpl });
             } catch (err) {
               throw new GatewayError(502, "File failed its check on LEZ", `This file on LEZ failed its check: ${err && err.message ? err.message : err}`);
             }
@@ -2340,7 +2436,7 @@ ${size ? `<meta property="og:image:width" content="${size[0]}">\n<meta property=
           site: name,
           signal: reqSignal,
         });
-        const { resolveAssetUrl, resolveCidUrl } = makeSubresourceResolvers(siteEntry, rootState);
+        const { resolveAssetUrl, resolveCidUrl, hasSiteFile } = makeSubresourceResolvers(siteEntry, rootState);
         sendContentResponse(req, res, {
           name,
           rootSha256: rootState.rootSha256,
@@ -2351,8 +2447,10 @@ ${size ? `<meta property="og:image:width" content="${size[0]}">\n<meta property=
           allowIndex,
           cacheControl: CACHE_CONTROL_IMMUTABLE,
           etag: `"${wantedSha}"`,
+          allowInlinePdf: true,
           resolveCidUrl,
           resolveAssetUrl,
+          hasSiteFile,
         });
         return;
       }
@@ -2468,13 +2566,37 @@ ${size ? `<meta property="og:image:width" content="${size[0]}">\n<meta property=
         const maxBytes = maxBytesForSitePath(sitePath, config);
         const blob = await fetchVerifiedBlob(entry.cid, targetSha, { maxBytes, site: name, signal: reqSignal });
 
-        const { resolveAssetUrl, resolveCidUrl } = makeSubresourceResolvers(
+        const { resolveAssetUrl, resolveCidUrl, hasSiteFile } = makeSubresourceResolvers(
           siteEntry,
           rootState,
           resolved.folderEntries,
           resolved.canonicalDir,
         );
         const kind = servedTypeForPath(sitePath).kind;
+        if (kind === "html") {
+          const htmlForPrefetch = new TextDecoder("utf-8", { fatal: false }).decode(blob.bytes);
+          const candidatePdfs = extractCandidatePdfIframePaths(htmlForPrefetch, sitePath);
+          for (const pdfPath of candidatePdfs) {
+            if (!hasSiteFile(pdfPath)) {
+              try {
+                await resolveLinksTree(rootState.rootList, pdfPath, loadFolderList, folderCache, {
+                  requireSha256: true,
+                  keyBySha256: true,
+                  onFolderSha: (folderSha) => {
+                    if (blocklist.isHashBlocked(folderSha).blocked) {
+                      throw new GatewayError(451, "Site removed", "This content has been removed from this gateway.", {
+                        code: "GATEWAY_BLOCKED",
+                        cacheControl: CACHE_CONTROL_BLOCKED,
+                      });
+                    }
+                  },
+                });
+              } catch (err) {
+                if (err instanceof ClientGoneError || reqSignal.aborted) throw err;
+              }
+            }
+          }
+        }
         const etag =
           kind === "html"
             ? `"html-${rootState.rootSha256.slice(0, 16)}-${targetSha.slice(0, 16)}"`
@@ -2490,8 +2612,10 @@ ${size ? `<meta property="og:image:width" content="${size[0]}">\n<meta property=
           allowIndex,
           cacheControl: CACHE_CONTROL_SHORT,
           etag,
+          allowInlinePdf: true,
           resolveCidUrl,
           resolveAssetUrl,
+          hasSiteFile,
         });
         return;
       }
@@ -2561,7 +2685,7 @@ ${size ? `<meta property="og:image:width" content="${size[0]}">\n<meta property=
           signal: reqSignal,
         });
 
-        const { resolveAssetUrl, resolveCidUrl } = makeSubresourceResolvers(siteEntry, rootState);
+        const { resolveAssetUrl, resolveCidUrl, hasSiteFile } = makeSubresourceResolvers(siteEntry, rootState);
         const kind = servedTypeForPath(matchedPath).kind;
         const etag =
           kind === "html"
@@ -2578,8 +2702,10 @@ ${size ? `<meta property="og:image:width" content="${size[0]}">\n<meta property=
           allowIndex,
           cacheControl: CACHE_CONTROL_SHORT,
           etag,
+          allowInlinePdf: true,
           resolveCidUrl,
           resolveAssetUrl,
+          hasSiteFile,
         });
         return;
       }

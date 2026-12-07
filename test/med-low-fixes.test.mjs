@@ -743,13 +743,13 @@ test("Finding 17: non-OK upstream bodies are cancelled, HTTP server has timeouts
   assert.equal(gw.renderCache.hits, 1);
   assert.equal(gw.renderCache.misses, 1);
 
-  // 304 Not Modified returns before touching renderCache
-  const hitsBefore304 = gw.renderCache.hits;
+  // 304 Not Modified never renders again: it reads the cached render only to send the page's own CSP
+  // (a PDF host page gets frame-src 'self' without sandbox, and a 304's headers replace the stored ones).
   const missesBefore304 = gw.renderCache.misses;
   const notMod = await invoke(gw, { host, path: "/", headers: { "if-none-match": first.headers.etag } });
   assert.equal(notMod.status, 304);
-  assert.equal(gw.renderCache.hits, hitsBefore304);
   assert.equal(gw.renderCache.misses, missesBefore304);
+  assert.equal(notMod.headers["content-security-policy"], first.headers["content-security-policy"]);
 
   // Second page also respects renderCacheMaxBytes
   const p2Res = await invoke(gw, { host, path: "/two.html" });
