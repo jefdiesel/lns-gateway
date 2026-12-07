@@ -3,18 +3,33 @@
 // the manifest transaction (= its LEZ tx hash), base58btc with the multibase prefix "z".
 //
 // Reading one: getTransaction(manifest) -> check sha256(tx bytes) == the CID's hash, the root call
-// goes to the lez-chunk program and decodes as a Manifest; then every piece transaction listed in
-// it: sha256(tx bytes) == the listed hash, same program, a Piece with the manifest's root/total and
-// its own index; then the Merkle root over the leaves, the size and the whole-file SHA-256.
-// Format: https://github.com/jefdiesel/lez-chunk SPEC.md (lez-chunk format v1).
+// goes to a lez-chunk program (DEFAULT_CONFIG.lezChunkPrograms) and decodes as a Manifest; then every
+// piece transaction listed in it: sha256(tx bytes) == the listed hash, the manifest's program, a Piece
+// with the manifest's root/total, its own index and its exact length; then the Merkle root over the
+// STORED bytes and their size; then (format v2, encoding 1) zstd decompression capped at
+// original_size; then the original file's size and SHA-256.
+// Format: https://github.com/jefdiesel/lez-chunk SPEC.md (lez-chunk format v1 and v2).
 
 import { createHash } from "node:crypto";
+import zlib from "node:zlib";
+import { promisify } from "node:util";
+import { DEFAULT_CONFIG } from "./derive.mjs";
 
 export const LEZ_CHUNK_CODEC = 0x300c01;
-export const LEZ_CHUNK_PROGRAM = "G6P3usoP91WiTi8ZnvtMLfPgayK5z8wCtoXqC4uJmCHE";
-const MAX_FILE = 8 * 1024 * 1024;
+/** Every lez-chunk program id this gateway accepts (the list lives in DEFAULT_CONFIG, derive.mjs). */
+export const LEZ_CHUNK_PROGRAMS = DEFAULT_CONFIG.lezChunkPrograms;
+/** The first (v1) lez-chunk program id; kept for callers and tests that build v1 files. */
+export const LEZ_CHUNK_PROGRAM = LEZ_CHUNK_PROGRAMS[0];
+// Gateway limit, not a format limit: neither the stored bytes nor the original file may exceed this.
+export const MAX_FILE = 8 * 1024 * 1024;
 const MAX_PIECES = 4096;
-const MAX_PIECE = 65536;
+export const MAX_PIECE_V1 = 65536;
+export const MAX_PIECE = 458752; // format v2 (448 KiB)
+export const ENCODING_NONE = 0;
+export const ENCODING_ZSTD = 1;
+// zstd window limit (2^23 = 8 MiB = MAX_FILE): covers every stream the uploader writes (level 19) for
+// any file the gateway accepts, and stops a hostile frame from making the decoder reserve up to 128 MiB.
+const ZSTD_WINDOW_LOG_MAX = 23;
 const B58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
 
 const sha256 = (b) => createHash("sha256").update(b).digest();
@@ -133,6 +148,7 @@ export function decodeInstruction(msg) {
     if (total < 1 || total > MAX_PIECES || index >= total) throw new Error("piece index out of range");
   } else if (tag === 1) {
     const version = r.u8("version");
+    if (version !== 1 && version !== 2) throw new Error(`manifest version ${version} is not supported (1 or 2)`);
     const root = Buffer.from(r.take(32, "root"));
     const totalSize = r.u64("total_size");
     const pieceSize = r.u32("piece_size");
@@ -143,10 +159,16 @@ export function decodeInstruction(msg) {
     const n = r.count("piece_txs", 32);
     const pieceTxs = [];
     for (let i = 0; i < n; i++) pieceTxs.push(Buffer.from(r.take(32, "piece_txs")).toString("hex"));
-    out = { kind: "manifest", version, root, totalSize, pieceSize, total, fileSha256, filename, mime, pieceTxs };
-    if (version !== 1) throw new Error(`manifest version ${version}`);
+    // Version 2 appends `encoding: u8, original_size: u64`; version 1 stores the file as is.
+    const encoding = version === 2 ? r.u8("encoding") : ENCODING_NONE;
+    const originalSize = version === 2 ? r.u64("original_size") : totalSize;
+    out = { kind: "manifest", version, root, totalSize, pieceSize, total, fileSha256, filename, mime, pieceTxs, encoding, originalSize };
+    if (encoding !== ENCODING_NONE && encoding !== ENCODING_ZSTD) throw new Error(`unknown encoding ${encoding} (0 = none, 1 = zstd)`);
+    if (encoding === ENCODING_NONE && originalSize !== totalSize) throw new Error("encoding 0: original_size must equal total_size");
     if (totalSize < 1 || totalSize > MAX_FILE) throw new Error("file size out of range");
-    if (pieceSize < 1 || pieceSize > MAX_PIECE || total < 1 || total > MAX_PIECES) throw new Error("piece layout out of range");
+    if (originalSize < 1 || originalSize > MAX_FILE) throw new Error("original file size out of range");
+    const maxPiece = version === 1 ? MAX_PIECE_V1 : MAX_PIECE;
+    if (pieceSize < 1 || pieceSize > maxPiece || total < 1 || total > MAX_PIECES) throw new Error("piece layout out of range");
     if (Math.ceil(totalSize / pieceSize) !== total || n !== total) throw new Error("piece count does not match the size");
   } else {
     throw new Error(`unknown instruction ${tag}`);
@@ -172,6 +194,53 @@ export function merkleRoot(pieces) {
   return level[0];
 }
 
+/** Expected length of piece `i` of manifest `m`: piece_size, the last one the remainder. */
+export function expectedPieceLength(m, i) {
+  return i === m.total - 1 ? m.totalSize - (m.total - 1) * m.pieceSize : m.pieceSize;
+}
+
+const zstdDecompress = promisify(zlib.zstdDecompress);
+
+/**
+ * Decompresses one zstd stream, refusing as soon as the output would exceed `cap` bytes (zip-bomb
+ * guard). Node grows the output as it goes (maxOutputLength), so nothing is allocated from `cap`.
+ */
+export async function zstdDecompressCapped(stored, cap) {
+  try {
+    return await zstdDecompress(stored, {
+      maxOutputLength: cap,
+      params: { [zlib.constants.ZSTD_d_windowLogMax]: ZSTD_WINDOW_LOG_MAX },
+    });
+  } catch (e) {
+    if (e && e.code === "ERR_BUFFER_TOO_LARGE") throw new Error(`the zstd stream decompresses to more than original_size (${cap} bytes): refused`);
+    throw new Error(`zstd decompression failed: ${e && e.message ? e.message : e}`);
+  }
+}
+
+/**
+ * Checks pieces (in index order) against a decoded manifest and returns the ORIGINAL file: exact piece
+ * lengths, every leaf and the Merkle root over the STORED bytes, the stored size; then decodes
+ * (encoding 1: zstd capped at original_size) and checks the original size and SHA-256. Throws on any
+ * mismatch. Pure: no network.
+ */
+export async function verifyLezChunkPieces(m, pieces) {
+  if (m.kind !== "manifest") throw new Error("not a manifest");
+  if (pieces.length !== m.total) throw new Error(`expected ${m.total} pieces, got ${pieces.length}`);
+  for (let i = 0; i < pieces.length; i++) {
+    if (!pieces[i] || pieces[i].length !== expectedPieceLength(m, i)) throw new Error(`piece ${i} has the wrong length`);
+  }
+  if (!merkleRoot(pieces).equals(m.root)) throw new Error("the pieces do not match the Merkle root");
+  const stored = Buffer.concat(pieces);
+  if (stored.length !== m.totalSize) throw new Error("the file size does not match the manifest");
+  let bytes;
+  if (m.encoding === ENCODING_NONE) bytes = stored;
+  else if (m.encoding === ENCODING_ZSTD) bytes = await zstdDecompressCapped(stored, m.originalSize);
+  else throw new Error(`unknown encoding ${m.encoding}`);
+  if (bytes.length !== m.originalSize) throw new Error("the decoded file size does not match original_size");
+  if (!sha256(bytes).equals(m.fileSha256)) throw new Error("the file does not match its SHA-256");
+  return bytes;
+}
+
 /** getTransaction(hash) on `rpc`, checked against its hash; returns the root call. */
 async function fetchTx(rpc, hash, { signal, timeoutMs, fetchImpl = fetch }) {
   const res = await fetchImpl(rpc, {
@@ -192,14 +261,17 @@ async function fetchTx(rpc, hash, { signal, timeoutMs, fetchImpl = fetch }) {
 }
 
 /**
- * Reads and checks the file a lez-chunk CID names. Returns { bytes, mime, filename, fileSha256 (hex),
- * manifestHash }. Throws on any failed check; nothing unchecked is returned.
+ * Reads and checks the file a lez-chunk CID names (format v1 or v2). Returns { bytes (the original
+ * file), mime, filename, fileSha256 (hex, of the original file), manifestHash, version, encoding }.
+ * The manifest must be sent to one of `programs` and every piece to that same program. Throws on any
+ * failed check; nothing unchecked is returned.
  */
-export async function fetchLezChunkFile(rpc, cid, { program = LEZ_CHUNK_PROGRAM, signal = null, timeoutMs = 15000, parallel = 4, fetchImpl = fetch } = {}) {
+export async function fetchLezChunkFile(rpc, cid, { programs = LEZ_CHUNK_PROGRAMS, signal = null, timeoutMs = 15000, parallel = 4, fetchImpl = fetch } = {}) {
   const manifestHash = lezChunkHashFromCid(cid);
   if (!manifestHash) throw new Error("not a lez-chunk CID");
   const m0 = await fetchTx(rpc, manifestHash, { signal, timeoutMs, fetchImpl });
-  if (m0.program !== program) throw new Error(`manifest was sent to ${m0.program}, not the lez-chunk program`);
+  if (!programs.includes(m0.program)) throw new Error(`manifest was sent to ${m0.program}, not a lez-chunk program`);
+  const program = m0.program;
   const m = decodeInstruction(m0.message);
   if (m.kind !== "manifest") throw new Error("the CID names a piece, not a manifest");
   const pieces = new Array(m.total);
@@ -211,13 +283,11 @@ export async function fetchLezChunkFile(rpc, cid, { program = LEZ_CHUNK_PROGRAM,
       if (call.program !== program) throw new Error(`piece ${i} was sent to another program`);
       const p = decodeInstruction(call.message);
       if (p.kind !== "piece" || p.index !== i || p.total !== m.total || !p.root.equals(m.root)) throw new Error(`piece ${i} does not belong to this file`);
+      if (p.data.length !== expectedPieceLength(m, i)) throw new Error(`piece ${i} has the wrong length`);
       pieces[i] = p.data;
     }
   };
   await Promise.all(Array.from({ length: Math.min(parallel, m.total) }, worker));
-  if (!merkleRoot(pieces).equals(m.root)) throw new Error("the pieces do not match the Merkle root");
-  const bytes = Buffer.concat(pieces);
-  if (bytes.length !== m.totalSize) throw new Error("the file size does not match the manifest");
-  if (!sha256(bytes).equals(m.fileSha256)) throw new Error("the file does not match its SHA-256");
-  return { bytes, mime: m.mime, filename: m.filename, fileSha256: m.fileSha256.toString("hex"), manifestHash };
+  const bytes = await verifyLezChunkPieces(m, pieces);
+  return { bytes, mime: m.mime, filename: m.filename, fileSha256: m.fileSha256.toString("hex"), manifestHash, version: m.version, encoding: m.encoding };
 }
