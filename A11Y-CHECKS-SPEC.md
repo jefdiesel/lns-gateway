@@ -20,7 +20,7 @@ The thresholds are WCAG 2.2 Level AA's. This is an automated subset, not a confo
 | --- | --- | --- |
 | Contrast | Text below 4.5:1, or below 3:1 for large text (24 px, or 18.66 px and bold), in the light colours, or in the dark colours when the page sets the background | In the dark colours only, when the page sets no background and the Names Browser's dark one is used: "set a background colour for dark mode" |
 | Headings | A level skipped going down, such as `h2` then `h4`; an empty heading | No `h1`, or more than one |
-| Links and controls | A link, button, form field, `svg role="img"` or `iframe` with no name | Link text that is only "click here", "here", "read more" or "link"; the same link text going to different places |
+| Links and controls | A link, button, form field, `svg role="img"` or `iframe` with no name | Link text that is only "click here", "here", "read more" or "link"; the same link text going to different places; an absolute `https://<name>.lnsweb.online/...` or `https://<name>.nameswallet.app/...` link to an LNS site (not reserved hosts such as `lez` or `www`): "use lns://<name> instead", since LNS browsers open `lns://` directly and the https gateway rewrites it to the https address |
 | Images | An `img` with no `alt`, even if it has `aria-label`; `alt=""` on an image that is the only content of a link or of a `figure` | The same `alt` on different images; `alt` under 4 words; `alt` that is a file name, only "image", "photo", "picture" or "logo", or starts "image of", "photo of" or "picture of"; promotional words in `alt` such as "stunning", "best", "unlock" or "experience", or a "!" |
 | Page | No `lang` on `html`; no `<title>`, or an empty one; a `meta viewport` with `user-scalable=no` or a `maximum-scale` below 2 | |
 

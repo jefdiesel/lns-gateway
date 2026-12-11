@@ -18,6 +18,7 @@ import { lstat, readdir, readFile, writeFile } from "node:fs/promises";
 import { join, relative, resolve, sep } from "node:path";
 
 import { compileExcludeMatcher } from "./publish.mjs";
+import { parseGatewayHost } from "./reserved.mjs";
 
 export const A11Y_MAX_PAGE_BYTES = 5 * 1024 * 1024;
 export const A11Y_VIEWPORT_WIDTH = 1280;
@@ -1602,6 +1603,34 @@ function accessibleName(el, idMap, { fromContent = true } = {}) {
   return collapseWs(el.attrs.get("title") || "");
 }
 
+// The HTTPS gateways that serve LNS sites as `https://<name>.<domain>/`. A link written that way only works
+// through the gateway; `lns://<name>` works in LNS browsers and the gateway turns it into the https address.
+export const LNS_GATEWAY_DOMAINS = ["lnsweb.online", "nameswallet.app"];
+
+/**
+ * `https://vest.lnsweb.online/docs/` -> `lns://vest/docs/`; null for anything that is not one LNS site on a
+ * gateway domain (the apex, reserved hosts like `lez` and `www`, other domains, ports, user info, `/.lns/` paths).
+ */
+export function gatewayLinkToLns(href) {
+  const raw = String(href ?? "").trim();
+  if (!/^https:\/\//i.test(raw)) return null;
+  let u;
+  try {
+    u = new URL(raw);
+  } catch {
+    return null;
+  }
+  if (u.protocol !== "https:" || u.username || u.password || u.port) return null;
+  for (const domain of LNS_GATEWAY_DOMAINS) {
+    const host = parseGatewayHost(u.hostname, domain);
+    if (!host.ok) continue;
+    if (u.pathname.startsWith("/.lns/")) return null;
+    const rest = (u.pathname === "/" ? "" : u.pathname) + u.search + u.hash;
+    return `lns://${host.name}${rest}`;
+  }
+  return null;
+}
+
 const VAGUE_LINK_TEXT = new Set(["click here", "here", "read more", "link", "more", "click", "this link", "learn more", "more info", "this"]);
 
 function normalizeHref(href, pagePath) {
@@ -1743,6 +1772,12 @@ function checkNames(doc, idMap, pagePath, add) {
     const role = (el.attrs.get("role") || "").toLowerCase();
     const ariaHidden = el.attrs.get("aria-hidden") === "true";
     if (el.tag === "a" && el.attrs.has("href")) {
+      const lnsHref = gatewayLinkToLns(el.attrs.get("href"));
+      if (lnsHref) {
+        add(el.line, "warning", "lns-link-gateway", `Link to ${el.attrs.get("href")} goes through the https gateway; use ${lnsHref} instead`, {
+          hint: "LNS browsers open lns:// links directly, and the https gateway turns them into https links for ordinary browsers.",
+        });
+      }
       if (ariaHidden) continue;
       const name = accessibleName(el, idMap);
       if (!name && hasEmptyAltImg(el)) continue; // reported on the <img> (a11y-img-alt-empty)
