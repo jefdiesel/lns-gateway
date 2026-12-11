@@ -1131,6 +1131,39 @@ ${size ? `<meta property="og:image:width" content="${size[0]}">\n<meta property=
     res.end(req.method === "HEAD" ? undefined : body);
   }
 
+  /** A name whose file on LEZ is a video or audio file: a page with the browser's own player.
+   *  The bare file is served under the asset CSP (default-src 'none'), which stops the browser's
+   *  built-in player from loading it, so the name's root gets this page instead (media-src 'self').
+   *  The file itself stays at /.lez/<cid> on this host. */
+  function serveLezMediaPage(req, res, name, cid, bareType) {
+    const host = `${name}.${config.domain}`;
+    const e = escapeHtml;
+    const isVideo = bareType.startsWith("video/");
+    const fileUrl = `https://${host}/.lez/${cid}`;
+    const tag = isVideo
+      ? `<video controls playsinline preload="metadata" src="/.lez/${e(cid)}"></video>`
+      : `<audio controls preload="metadata" src="/.lez/${e(cid)}"></audio>`;
+    const html = `<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>${e(name)}</title>
+<meta property="og:type" content="${isVideo ? "video.other" : "music.song"}">
+<meta property="og:title" content="${e(name)}">
+<meta property="og:url" content="https://${e(host)}/">
+<meta property="${isVideo ? "og:video" : "og:audio"}" content="${e(fileUrl)}">
+<meta property="${isVideo ? "og:video:type" : "og:audio:type"}" content="${e(bareType)}">
+<style>html,body{margin:0;height:100%;background:#111}body{display:flex;align-items:center;justify-content:center}video{max-width:100vw;max-height:100vh;display:block}audio{width:min(640px,90vw)}</style>
+</head><body>${tag}</body></html>
+`;
+    const body = Buffer.from(html, "utf-8");
+    applySecurityHeaders(res, { allowIndex: false, csp: GATEWAY_HTTP_CSP, allowCors: false });
+    res.setHeader("Content-Type", "text/html; charset=utf-8");
+    res.setHeader("Cache-Control", CACHE_CONTROL_SHORT);
+    res.setHeader("Content-Length", String(body.length));
+    res.writeHead(200);
+    res.end(req.method === "HEAD" ? undefined : body);
+  }
+
   /** The lez-chunk CID a name points at: its `cid` record if that is a lez-chunk CID, else an older
    *  `chunk` record (64 hex, the manifest transaction hash), else null. */
   function lezCidOfRecord(record) {
@@ -2321,6 +2354,10 @@ ${size ? `<meta property="og:image:width" content="${size[0]}">\n<meta property=
           const bareType = String(peek.mime || "").split(";")[0].trim().toLowerCase();
           if (["image/jpeg", "image/png", "image/gif", "image/webp"].includes(bareType)) {
             await serveLezImagePage(req, res, name, lezCid, peek);
+            return;
+          }
+          if (/^(video|audio)\/[a-z0-9.+-]+$/.test(bareType)) {
+            serveLezMediaPage(req, res, name, lezCid, bareType);
             return;
           }
           // A ChunkTech folder site: its root is a links list; fall through to the site path below.

@@ -168,3 +168,34 @@ test("live gateway: v2 (zstd) files serve like v1 files: /.lez/<cid>, single-fil
     await gateway.close();
   }
 });
+
+test("live gateway: a video or audio name gets a player page; the file stays at /.lez/<cid>", async () => {
+  const env = fakeLez();
+  const mp4 = Buffer.concat([Buffer.from([0, 0, 0, 0x18]), Buffer.from("ftypisom"), Buffer.alloc(4000, 7)]);
+  const video = env.put(mp4, { filename: "clip.mp4", mime: "video/mp4", version: 1 });
+  env.putName("zvideo", { cid: video.cid });
+  const audio = env.put(Buffer.alloc(3000, 5), { filename: "song.mp3", mime: "audio/mpeg", version: 1 });
+  env.putName("zaudio", { cid: audio.cid });
+  const gateway = createGatewayHandler({
+    configOverrides: { domain: "nameswallet.app", sequencer: RPC, storageApi: "" },
+    fetchImpl: env.fetchImpl,
+    deriveFn: fastDerive,
+  });
+  try {
+    const page = await invoke(gateway, "zvideo.nameswallet.app", "/");
+    assert.equal(page.status, 200);
+    assert.match(page.headers["content-type"], /^text\/html/);
+    const html = page.body.toString("utf-8");
+    assert.ok(html.includes(`<video controls playsinline preload="metadata" src="/.lez/${video.cid}">`));
+    assert.match(String(page.headers["content-security-policy"]), /media-src 'self'/);
+    assert.doesNotMatch(html, /<script/i);
+    const file = await invoke(gateway, "zvideo.nameswallet.app", `/.lez/${video.cid}`);
+    assert.equal(file.status, 200);
+    assert.deepEqual(file.body, mp4);
+    assert.match(file.headers["content-type"], /^video\/mp4/);
+    const apage = await invoke(gateway, "zaudio.nameswallet.app", "/");
+    assert.ok(apage.body.toString("utf-8").includes(`<audio controls preload="metadata" src="/.lez/${audio.cid}">`));
+  } finally {
+    await gateway.close();
+  }
+});
