@@ -999,7 +999,8 @@ export function createGatewayHandler({
   const rootSingleFlight = new SingleFlight();
   // `/.lez/<cid>`: files stored in LEZ transactions (lez-chunk), verified, kept by CID (content-addressed,
   // so a kept copy is always right). Small: 64 files.
-  const lezFileCache = new LruCache(64);
+  // Files may be up to 128 MiB now, so the cache is bounded by bytes (512 MiB), not only by count.
+  const lezFileCache = new ByteBoundedLruCache({ maxBytes: 512 * 1024 * 1024, maxEntries: 64, sizeOf: (v) => v?.bytes?.length ?? 0 });
   const lezFileSingleFlight = new SingleFlight();
 
   /** Serves the file a lez-chunk CID names, verified, with its own type (lezchunk.mjs checks every byte). */
@@ -1029,7 +1030,8 @@ export function createGatewayHandler({
       source: "lez-chunk",
       sitePath: "/file" + ext,
       dispositionFilename: safeLezDispositionFilename(file.filename, ext),
-      allowInlinePdf: false,
+      // A PDF answers inline only to `?lns-view=inline` (the PDF page's frame); the plain URL stays a download.
+      allowInlinePdf: bare === "application/pdf",
       rawBytes: file.bytes,
       allowIndex: false,
       cacheControl,
@@ -1124,6 +1126,32 @@ ${size ? `<meta property="og:image:width" content="${size[0]}">\n<meta property=
 `;
     const body = Buffer.from(html, "utf-8");
     applySecurityHeaders(res, { allowIndex: false, csp: GATEWAY_HTTP_CSP, allowCors: false });
+    res.setHeader("Content-Type", "text/html; charset=utf-8");
+    res.setHeader("Cache-Control", CACHE_CONTROL_SHORT);
+    res.setHeader("Content-Length", String(body.length));
+    res.writeHead(200);
+    res.end(req.method === "HEAD" ? undefined : body);
+  }
+
+  /** A name whose file on LEZ is a PDF: a page that frames it, so the browser's own PDF viewer shows it.
+   *  The frame asks for /.lez/<cid>?lns-view=inline, the one URL that answers inline (frame-ancestors 'self');
+   *  the plain /.lez/<cid> stays a download. The page itself has no scripts (GATEWAY_PDF_HOST_HTTP_CSP). */
+  function serveLezPdfPage(req, res, name, cid, file) {
+    const host = `${name}.${config.domain}`;
+    const e = escapeHtml;
+    const title = String(file.filename || "").replace(/\.pdf$/i, "") || name;
+    const html = `<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>${e(name)}</title>
+<meta property="og:type" content="website">
+<meta property="og:title" content="${e(name)}">
+<meta property="og:url" content="https://${e(host)}/">
+<style>html,body{margin:0;height:100%;background:#2b2b2b}iframe{display:block;border:0;width:100vw;height:100vh}</style>
+</head><body><iframe class="lns-pdf" src="/.lez/${e(cid)}?${PDF_INLINE_QUERY}" title="${e(title)}"></iframe></body></html>
+`;
+    const body = Buffer.from(html, "utf-8");
+    applySecurityHeaders(res, { allowIndex: false, csp: GATEWAY_PDF_HOST_HTTP_CSP, allowCors: false });
     res.setHeader("Content-Type", "text/html; charset=utf-8");
     res.setHeader("Cache-Control", CACHE_CONTROL_SHORT);
     res.setHeader("Content-Length", String(body.length));
@@ -2354,6 +2382,10 @@ ${size ? `<meta property="og:image:width" content="${size[0]}">\n<meta property=
           const bareType = String(peek.mime || "").split(";")[0].trim().toLowerCase();
           if (["image/jpeg", "image/png", "image/gif", "image/webp"].includes(bareType)) {
             await serveLezImagePage(req, res, name, lezCid, peek);
+            return;
+          }
+          if (bareType === "application/pdf") {
+            serveLezPdfPage(req, res, name, lezCid, peek);
             return;
           }
           if (/^(video|audio)\/[a-z0-9.+-]+$/.test(bareType)) {

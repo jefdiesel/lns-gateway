@@ -199,3 +199,43 @@ test("live gateway: a video or audio name gets a player page; the file stays at 
     await gateway.close();
   }
 });
+
+test("live gateway: a PDF name gets a page framing the inline PDF; the plain file stays a download; big files load", async () => {
+  const env = fakeLez();
+  // Over the old 8 MiB limit, stored raw in v2 pieces (zstd would shrink the zeros, so use v1-style raw via random-ish bytes).
+  const big = Buffer.alloc(9 * 1024 * 1024);
+  for (let i = 0; i < big.length; i += 4) big.writeUInt32LE((i * 2654435761) >>> 0, i);
+  const pdf = Buffer.concat([Buffer.from("%PDF-1.6\n"), big]);
+  const file = env.put(pdf, { filename: "lan-issue-03.pdf", mime: "application/pdf", version: 1 });
+  env.putName("zpdf", { cid: file.cid });
+  const gateway = createGatewayHandler({
+    configOverrides: { domain: "nameswallet.app", sequencer: RPC, storageApi: "" },
+    fetchImpl: env.fetchImpl,
+    deriveFn: fastDerive,
+  });
+  try {
+    const page = await invoke(gateway, "zpdf.nameswallet.app", "/");
+    assert.equal(page.status, 200);
+    assert.match(page.headers["content-type"], /^text\/html/);
+    const html = page.body.toString("utf-8");
+    assert.ok(html.includes(`<iframe class="lns-pdf" src="/.lez/${file.cid}?lns-view=inline" title="lan-issue-03">`));
+    const csp = String(page.headers["content-security-policy"]);
+    assert.match(csp, /frame-src 'self'/);
+    assert.doesNotMatch(csp, /sandbox/);
+    assert.doesNotMatch(html, /<script/i);
+
+    const inline = await invoke(gateway, "zpdf.nameswallet.app", `/.lez/${file.cid}?lns-view=inline`);
+    assert.equal(inline.status, 200);
+    assert.match(inline.headers["content-type"], /^application\/pdf/);
+    assert.doesNotMatch(String(inline.headers["content-disposition"] || ""), /attachment/);
+    assert.match(String(inline.headers["content-security-policy"]), /frame-ancestors 'self'/);
+    assert.deepEqual(inline.body, pdf);
+
+    const plain = await invoke(gateway, "zpdf.nameswallet.app", `/.lez/${file.cid}`);
+    assert.equal(plain.status, 200);
+    assert.match(String(plain.headers["content-disposition"] || ""), /attachment/);
+    assert.notEqual(plain.headers["etag"], inline.headers["etag"]);
+  } finally {
+    await gateway.close();
+  }
+});

@@ -21,14 +21,14 @@ export const LEZ_CHUNK_PROGRAMS = DEFAULT_CONFIG.lezChunkPrograms;
 /** The first (v1) lez-chunk program id; kept for callers and tests that build v1 files. */
 export const LEZ_CHUNK_PROGRAM = LEZ_CHUNK_PROGRAMS[0];
 // Gateway limit, not a format limit: neither the stored bytes nor the original file may exceed this.
-export const MAX_FILE = 8 * 1024 * 1024;
+export const MAX_FILE = 128 * 1024 * 1024;
 const MAX_PIECES = 4096;
 export const MAX_PIECE_V1 = 65536;
 export const MAX_PIECE = 458752; // format v2 (448 KiB)
 export const ENCODING_NONE = 0;
 export const ENCODING_ZSTD = 1;
-// zstd window limit (2^23 = 8 MiB = MAX_FILE): covers every stream the uploader writes (level 19) for
-// any file the gateway accepts, and stops a hostile frame from making the decoder reserve up to 128 MiB.
+// zstd window limit (2^23 = 8 MiB): the uploader writes level 19, whose window is 2^23 for any file
+// size, and the limit stops a hostile frame from making the decoder reserve up to 128 MiB.
 const ZSTD_WINDOW_LOG_MAX = 23;
 const B58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
 

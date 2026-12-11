@@ -511,7 +511,7 @@ test("live gateway: pdf host page gets pdf-host CSP, normal page keeps old CSP b
   }
 });
 
-test("live gateway: single-file lez-chunk PDF root uses manifest filename and changes nothing else", async () => {
+test("live gateway: a single-file lez-chunk PDF root is a page framing it; the file URL keeps the manifest filename", async () => {
   const env = createFakeLezEnv();
 
   const namedPdf = env.putLezChunkFile(SAMPLE_PDF_BYTES, {
@@ -537,41 +537,42 @@ test("live gateway: single-file lez-chunk PDF root uses manifest filename and ch
   });
 
   try {
+    // The name's root is a page that frames the PDF inline (the browser's own viewer shows it).
     const rootRes = await invokeGateway(gateway, {
       host: "farewell-to-westphalia-foss-ed.nameswallet.app",
       url: "/",
     });
     assert.equal(rootRes.status, 200);
-    assert.deepEqual(rootRes.body, SAMPLE_PDF_BYTES);
-    assert.equal(rootRes.headers["content-type"], "application/octet-stream");
-    assert.equal(
-      rootRes.headers["content-disposition"],
-      'attachment; filename="farewell-to-westphalia-foss-ed.pdf"',
-    );
-    assert.equal(rootRes.headers["x-frame-options"], "DENY");
-    assert.equal(rootRes.headers["content-security-policy"], ASSET_HTTP_CSP);
-    assert.equal(rootRes.headers["x-content-type-options"], "nosniff");
-    assert.equal(rootRes.headers["vary"], undefined);
+    assert.match(rootRes.headers["content-type"], /^text\/html/);
+    assert.ok(rootRes.body.toString("utf-8").includes(`src="/.lez/${namedPdf.cid}?lns-view=inline"`));
 
-    // Even with Sec-Fetch-Dest: iframe, a single-file PDF root stays an attachment as before
-    const iframeRootRes = await invokeGateway(gateway, {
+    // The plain file URL stays an attachment, named from the manifest, under the asset CSP.
+    const fileRes = await invokeGateway(gateway, {
       host: "farewell-to-westphalia-foss-ed.nameswallet.app",
-      url: "/",
+      url: `/.lez/${namedPdf.cid}`,
+    });
+    assert.equal(fileRes.status, 200);
+    assert.deepEqual(fileRes.body, SAMPLE_PDF_BYTES);
+    assert.equal(fileRes.headers["content-type"], "application/octet-stream");
+    assert.equal(fileRes.headers["content-disposition"], 'attachment; filename="farewell-to-westphalia-foss-ed.pdf"');
+    assert.equal(fileRes.headers["x-frame-options"], "DENY");
+    assert.equal(fileRes.headers["content-security-policy"], ASSET_HTTP_CSP);
+    assert.equal(fileRes.headers["x-content-type-options"], "nosniff");
+    assert.equal(fileRes.headers["vary"], undefined);
+
+    // Sec-Fetch-Dest: iframe does not change the plain URL's answer.
+    const iframeRes = await invokeGateway(gateway, {
+      host: "farewell-to-westphalia-foss-ed.nameswallet.app",
+      url: `/.lez/${namedPdf.cid}`,
       headers: { "Sec-Fetch-Dest": "iframe" },
     });
-    assert.equal(iframeRootRes.status, 200);
-    assert.equal(iframeRootRes.headers["content-type"], "application/octet-stream");
-    assert.equal(
-      iframeRootRes.headers["content-disposition"],
-      'attachment; filename="farewell-to-westphalia-foss-ed.pdf"',
-    );
-    assert.equal(iframeRootRes.headers["x-frame-options"], "DENY");
-    assert.equal(iframeRootRes.headers["content-security-policy"], ASSET_HTTP_CSP);
+    assert.equal(iframeRes.headers["content-type"], "application/octet-stream");
+    assert.equal(iframeRes.headers["x-frame-options"], "DENY");
 
     // Empty manifest filename falls back cleanly to file.pdf
     const fallbackRes = await invokeGateway(gateway, {
       host: "unnamed-pdf-root.nameswallet.app",
-      url: "/",
+      url: `/.lez/${unnamedPdf.cid}`,
     });
     assert.equal(fallbackRes.status, 200);
     assert.equal(fallbackRes.headers["content-disposition"], 'attachment; filename="file.pdf"');
